@@ -100,6 +100,7 @@ class RuleAnalyzer:
             Dictionary with conflict categories: {'critical': [], 'warning': [], 'info': [], 'protocol_layering': [], 'sticky_buffer_order': [], 'udp_flow_established': [], 'protocol_keyword_mismatch': []}
         """
         conflicts = {'critical': [], 'warning': [], 'info': [], 'protocol_layering': [], 'sticky_buffer_order': [], 'udp_flow_established': [], 'protocol_keyword_mismatch': [], 'asymmetric_flow': [], 'reject_unsupported_protocol': [], 'unsupported_keywords': [], 'pcre_restrictions': [], 'priority_strict_order': []}
+        self._handshake_drop_findings = {}
         
         # Filter out comments and blank lines for analysis
         actual_rules = [r for r in rules if not getattr(r, 'is_comment', False) and not getattr(r, 'is_blank', False)]
@@ -166,6 +167,10 @@ class RuleAnalyzer:
                 if protocol_conflict:
                     conflicts['protocol_layering'].append(protocol_conflict)
         
+        # Handshake-drop findings are pairwise; drop the ones an earlier pass
+        # rule in the file makes moot (needs the whole rule list).
+        self._drop_shielded_handshake_findings(rules, conflicts, variables)
+
         # Remove critical/warning conflicts that are covered by protocol layering conflicts
         self._deduplicate_protocol_layering_conflicts(conflicts)
         
@@ -2375,28 +2380,35 @@ class RuleAnalyzer:
         if not self.rules_could_match_same_traffic(higher_priority_rule, lower_priority_rule, variables):
             return None
         
-        # Check if higher priority rule is SIGNIFICANTLY broader than lower priority rule
-        # This is critical - we only flag if the shadowing is meaningful
-        if not self.is_significantly_broader(higher_priority_rule, lower_priority_rule):
-            return None
-        
-        # IMPORTANT: Check if this is truly an IPONLY rule (no keywords at all)
-        # vs a PKT rule (has flow keywords) or app-layer rule
-        # Pure IPONLY rules are the most dangerous because they match at packet level
-        # with NO constraints beyond IP/network/port matching
-        #
-        # PKT rules with flow keywords (like flow:to_server) are more constrained and
-        # typically work correctly with app-layer rules since they both respect flow state
         higher_rule_type = self.get_suricata_rule_type(higher_priority_rule)
-        
-        # Only flag as a protocol layering conflict if:
-        # 1. It's a true IPONLY rule (no keywords), OR
-        # 2. It's a PKT/low-level rule WITHOUT flow keywords
-        if higher_rule_type == 'SIG_TYPE_PKT':
-            # It's a PKT rule - check if it has flow keywords
-            # PKT rules with flow keywords generally work correctly with app-layer rules
-            if self.has_flow_keywords(higher_priority_rule):
-                return None  # Flow keywords help mitigate the issue
+
+        # Handshake drop (verified live on AWS Network Firewall): a packet-level
+        # drop/reject whose only option is a flow keyword without
+        # 'established' (e.g. flow:to_server) matches the TCP handshake
+        # packets, so it kills the connection before any application-layer
+        # rule can match, whatever the file order. Its flow keyword is NOT a
+        # mitigation here, and the breadth test below does not apply (a drop
+        # on port 443 still blocks every TLS connection to 443). Flag it only
+        # when the drop covers the application rule's networks, so a
+        # deliberately narrow block (one destination IP) is not reported.
+        handshake_drop = (higher_rule_type == 'SIG_TYPE_PKT'
+                          and self._pkt_rule_acts_on_handshake(higher_priority_rule))
+        if handshake_drop:
+            if not self._networks_cover(higher_priority_rule, lower_priority_rule, variables):
+                return None
+        else:
+            # Check if higher priority rule is SIGNIFICANTLY broader than lower priority rule
+            # This is critical - we only flag if the shadowing is meaningful
+            if not self.is_significantly_broader(higher_priority_rule, lower_priority_rule):
+                return None
+
+            # PKT rules with flow keywords (like flow:established) are more
+            # constrained and typically work correctly with app-layer rules.
+            # Handshake drops were handled above; this exemption still covers
+            # packet-level pass/alert rules, 'established' rules and flowbits.
+            if higher_rule_type == 'SIG_TYPE_PKT':
+                if self.has_flow_keywords(higher_priority_rule):
+                    return None  # Flow keywords help mitigate the issue
         # If it's IPONLY (no keywords), we continue to flag it
         
         # ------------------------------------------------------------------
@@ -2458,6 +2470,19 @@ class RuleAnalyzer:
                 "(add flow keywords, tighten scope, or adjust the country "
                 "qualifier) so it no longer pre-empts the rule at line {ll}."
             ).format(hl=higher_line, ll=lower_line_num)
+
+        if not informational:
+            special = self._first_packet_or_handshake_finding(
+                upper_rule, lower_rule, upper_line, lower_line,
+                higher_priority_rule, lower_priority_rule,
+                higher_line, lower_line_num, higher_priority_is_upper,
+                handshake_drop, higher_type_label, variables)
+            if special is not None:
+                # (None, None) means: verified not a conflict for this pair.
+                finding, sev = special
+                if finding is None:
+                    return None
+                return tag_finding(finding, Category.PROTOCOL_LAYERING, sev)
 
         result = None
 
@@ -3116,6 +3141,317 @@ class RuleAnalyzer:
         # Return True only if it has flow state keywords but no content matching
         return has_flow
     
+    # Option keywords that do not affect what traffic a rule matches.
+    _NON_MATCHING_KEYWORDS = frozenset((
+        'msg', 'sid', 'rev', 'gid', 'classtype', 'priority', 'reference',
+        'metadata', 'target', 'alert', 'noalert',
+    ))
+
+    def _match_keywords_and_flow(self, rule: SuricataRule):
+        """Return (match_keyword_names, flow_tokens) for a rule.
+
+        ``match_keyword_names`` is the set of option keywords that affect
+        matching (descriptive keywords such as msg/sid/alert are dropped).
+        ``flow_tokens`` is the set of comma-separated values of every
+        ``flow:`` option, lower-cased (e.g. {'established', 'to_server'}).
+        Quoted values are already masked by ``_keyword_content``.
+        """
+        names = set()
+        tokens = set()
+        for part in self._keyword_content(rule).split(';'):
+            part = part.strip()
+            if not part:
+                continue
+            name, _, value = part.partition(':')
+            name = name.strip().lower()
+            if not name or name in self._NON_MATCHING_KEYWORDS:
+                continue
+            names.add(name)
+            if name == 'flow':
+                for token in value.split(','):
+                    token = token.strip().lower()
+                    if token:
+                        tokens.add(token)
+        return names, tokens
+
+    def _pkt_rule_acts_on_handshake(self, rule: SuricataRule) -> bool:
+        """True for a drop/reject packet rule that matches handshake packets.
+
+        Verified on AWS Network Firewall: ``drop tcp ... (flow:to_server;)``
+        drops every SYN, so no application-layer rule ever sees the flow,
+        while ``flow:established,to_server`` lets the handshake through.
+        Only tcp rules whose sole matching option is ``flow`` qualify, with
+        flow values limited to to_server/from_client/stateless (no
+        'established').
+        Rules with any other matching keyword (flowbits, dsize, content, ...)
+        keep the previous behavior.
+        """
+        if (rule.action or '').lower() not in ('drop', 'reject'):
+            return False
+        if (rule.protocol or '').lower() != 'tcp':
+            return False
+        names, tokens = self._match_keywords_and_flow(rule)
+        if names != {'flow'} or not tokens:
+            return False
+        return tokens <= {'to_server', 'from_client', 'stateless'}
+
+    def _pkt_rule_matches_client_first_packet(self, rule: SuricataRule) -> bool:
+        """True for a packet rule that matches the client's first packet.
+
+        Limited to the live-verified form: the only matching option is
+        ``flow`` with to_server/from_client (no 'established'), so the rule
+        matches the client's SYN.
+        """
+        names, tokens = self._match_keywords_and_flow(rule)
+        if names != {'flow'} or not tokens:
+            return False
+        return tokens <= {'to_server', 'from_client'}
+
+    def _networks_cover(self, broader: SuricataRule, narrower: SuricataRule,
+                        variables: Dict[str, str]) -> bool:
+        """True when ``broader``'s source and destination networks each equal
+        or contain ``narrower``'s (ports are not compared)."""
+        return (self.is_network_equal_or_broader(broader.src_net, narrower.src_net, variables)
+                and self.is_network_equal_or_broader(broader.dst_net, narrower.dst_net, variables))
+
+    def _ip_only_rule_matches_reply(self, ip_rule: SuricataRule, pkt_rule: SuricataRule,
+                                    variables: Dict[str, str]) -> bool:
+        """Could the IP-only rule match the server-to-client reply of a flow
+        that ``pkt_rule`` (a client-to-server rule) matches?
+
+        The reply's source is the packet rule's destination and its
+        destination is the packet rule's source. Uses the loose (possible
+        overlap) network and port checks, so an unknown range counts as a
+        possible match.
+        """
+        if ip_rule.direction == '<>':
+            return True
+        return (self.networks_overlap_loose(ip_rule.src_net, pkt_rule.dst_net, variables)
+                and self.networks_overlap_loose(ip_rule.dst_net, pkt_rule.src_net, variables)
+                and self.ports_overlap_loose(ip_rule.src_port, pkt_rule.dst_port)
+                and self.ports_overlap_loose(ip_rule.dst_port, pkt_rule.src_port))
+
+    def _first_packet_or_handshake_finding(self, upper_rule, lower_rule, upper_line, lower_line,
+                                           higher_rule, lower_rule_pl, higher_line, lower_line_pl,
+                                           higher_is_upper, handshake_drop, higher_label,
+                                           variables):
+        """Verified wording for two inter-type pair shapes.
+
+        Returns None when the pair is neither shape (the caller keeps its
+        generic wording), ``(None, None)`` when the pair is verified not to
+        conflict, or ``(finding_dict, Severity)``.
+
+        Shapes (all verified on AWS Network Firewall, strict order):
+
+        * First-packet pair: an IP-only rule vs a packet rule that matches
+          the client's first packet. IP-only rules are inspected once per
+          direction, on that direction's first packet; on that packet both
+          rules match and the EARLIER rule in the file decides (a pass stops
+          later rules; a drop does not stop later rules from matching and
+          logging). The IP-only rule also gets one look at the server's first
+          reply packet.
+        * Handshake drop: a packet-level drop with a non-established flow
+          keyword vs an application-layer rule. The drop kills the handshake,
+          so file order does not matter.
+        """
+        h_action = (higher_rule.action or '').lower()
+        l_action = (lower_rule_pl.action or '').lower()
+        blocking = ('drop', 'reject')
+        hp = higher_rule.protocol.upper()
+        lp = lower_rule_pl.protocol.upper()
+        hl = higher_line
+        ll = lower_line_pl
+
+        def finding(issue, suggestion):
+            return {
+                'upper_rule': upper_rule,
+                'lower_rule': lower_rule,
+                'upper_line': upper_line,
+                'lower_line': lower_line,
+                'severity': 'protocol_layering',
+                'issue': issue,
+                'suggestion': suggestion,
+            }
+
+        if handshake_drop:
+            if h_action not in blocking:
+                return None
+            cause = ("{hp} rule at line {hl} ({lbl}) has no 'established' flow option, so it "
+                     "drops the connection's handshake packets before the {lp} rule at line {ll} "
+                     "can inspect application data").format(hp=hp, hl=hl, lbl=higher_label, lp=lp, ll=ll)
+            fix = ("add 'established' to the flow option at line {hl} (for example, "
+                   "flow:established,to_server) so it only acts after the handshake").format(hl=hl)
+            if l_action == 'pass':
+                made = finding(cause + ", potentially blocking traffic that should be allowed",
+                               "Reordering the rules will not change this; " + fix +
+                               ", or leave as-is if intended.")
+            elif l_action == 'alert':
+                made = finding(cause + ", preventing alerts from being generated",
+                               "Reordering the rules will not change this; " + fix +
+                               ", or leave as-is if intended.")
+            elif l_action in blocking:
+                made = finding(cause + ", making the rule at line {ll} redundant".format(ll=ll),
+                               "Reordering the rules will not change this. Remove line {ll}, "
+                               "or {fix}, or leave as-is if intended.".format(ll=ll, fix=fix))
+            else:
+                return None
+            # Re-checked against the whole file in analyze_rule_conflicts.
+            self._handshake_drop_meta()[id(made)] = (higher_rule, lower_rule_pl, hl)
+            return (made, Severity.WARNING)
+
+        if (self.get_detailed_suricata_rule_type(higher_rule) != 'SIG_TYPE_IPONLY'
+                or self.get_suricata_rule_type(lower_rule_pl) != 'SIG_TYPE_PKT'
+                or not self._pkt_rule_matches_client_first_packet(lower_rule_pl)):
+            return None
+
+        reply = self._ip_only_rule_matches_reply(higher_rule, lower_rule_pl, variables)
+        # Which servers' replies the IP-only rule can match: those whose
+        # address is in its source range.
+        if (higher_rule.src_net or '').strip().lower() == 'any':
+            reply_servers = "from any server (its source is 'any')"
+        else:
+            reply_servers = "from servers in {srv}".format(srv=higher_rule.src_net)
+
+        # IP-only drop/reject vs packet pass.
+        if h_action in blocking and l_action == 'pass':
+            if not higher_is_upper:
+                # The earlier pass decides the client's first packet.
+                if not reply:
+                    return (None, None)
+                return (finding(
+                    "{lp} pass rule at line {ll} is earlier in the file and allows the client's "
+                    "first packet, but the {hp} rule at line {hl} ({lbl}) also matches the first "
+                    "reply packet {srv}, so those flows are still blocked".format(
+                        lp=lp, ll=ll, hp=hp, hl=hl, lbl=higher_label, srv=reply_servers),
+                    "If those servers should be reachable, narrow line {hl} so it does not "
+                    "match their replies; otherwise leave as-is if intended.".format(hl=hl)),
+                    Severity.WARNING)
+            suggestion = ("Move line {ll} above line {hl} so the pass decides the client's first "
+                          "packet.").format(ll=ll, hl=hl)
+            if reply:
+                suggestion += (" Line {hl} would still block the reply {srv}, so also narrow "
+                               "line {hl} if those servers should be reachable.").format(
+                                   hl=hl, srv=reply_servers)
+            suggestion += " Or leave as-is if intended."
+            return (finding(
+                "{hp} rule at line {hl} ({lbl}) is earlier in the file than the {lp} pass rule at "
+                "line {ll}, so it decides the client's first packet and blocks the whole "
+                "flow, potentially blocking traffic that should be allowed".format(
+                    hp=hp, hl=hl, lbl=higher_label, lp=lp, ll=ll),
+                suggestion),
+                Severity.WARNING)
+
+        # IP-only pass vs packet drop/reject.
+        if h_action == 'pass' and l_action in blocking:
+            if not higher_is_upper:
+                # The earlier drop decides the client's first packet.
+                return (None, None)
+            pass_covers_drop = (
+                self._networks_cover(higher_rule, lower_rule_pl, variables)
+                and self.is_port_equal_or_broader(higher_rule.src_port, lower_rule_pl.src_port, variables)
+                and self.is_port_equal_or_broader(higher_rule.dst_port, lower_rule_pl.dst_port, variables))
+            if not pass_covers_drop:
+                # Allow-specific-then-deny-the-rest: the drop still applies to
+                # all traffic the pass does not match.
+                return (finding(
+                    "{hp} pass rule at line {hl} ({lbl}) is earlier in the file than the {lp} {act} "
+                    "rule at line {ll}, so it decides the client's first packet and allows the whole "
+                    "flow for the traffic it matches; line {ll} still applies to all other "
+                    "traffic".format(hp=hp, hl=hl, lbl=higher_label, lp=lp, act=l_action, ll=ll),
+                    "No change is needed if line {hl} is an intended exception to line {ll}; "
+                    "otherwise narrow line {hl}.".format(hl=hl, ll=ll)),
+                    Severity.INFORMATIONAL)
+            return (finding(
+                "{hp} pass rule at line {hl} ({lbl}) is earlier in the file than the {lp} {act} "
+                "rule at line {ll}, so it decides the client's first packet and allows the whole "
+                "flow; the rule at line {ll} never acts on it, potentially allowing traffic "
+                "that should be blocked".format(
+                    hp=hp, hl=hl, lbl=higher_label, lp=lp, act=l_action, ll=ll),
+                "Move line {ll} above line {hl} so it decides the client's first packet, or leave "
+                "as-is if intended.".format(ll=ll, hl=hl)),
+                Severity.WARNING)
+
+        # IP-only drop/reject vs packet alert (either order).
+        if h_action in blocking and l_action == 'alert':
+            return (finding(
+                "{lp} alert rule at line {ll} still alerts on the client's first packet, but the "
+                "{hp} rule at line {hl} ({lbl}) then blocks the whole flow, so line {ll} "
+                "cannot alert on any later packet of that flow".format(
+                    lp=lp, ll=ll, hp=hp, hl=hl, lbl=higher_label),
+                "Reordering the rules will not change this. No change is needed if one alert per "
+                "blocked flow is enough; otherwise narrow line {hl} so it does not match "
+                "this traffic.".format(hl=hl)),
+                Severity.INFORMATIONAL)
+
+        # IP-only drop/reject vs packet drop/reject (either order).
+        if h_action in blocking and l_action in blocking:
+            return (finding(
+                "Both rules match the client's first packet; the {hp} rule at line {hl} ({lbl}) "
+                "then blocks the whole flow, making the rule at line {ll} redundant".format(
+                    hp=hp, hl=hl, lbl=higher_label, ll=ll),
+                "Reordering the rules will not change this. Remove line {ll} or narrow line {hl} "
+                "if the overlap was unintended, or leave as-is if intended.".format(ll=ll, hl=hl)),
+                Severity.WARNING)
+
+        return None
+
+    def _handshake_drop_meta(self):
+        """Per-run registry: id(finding) -> (drop_rule, app_rule, drop_line)."""
+        meta = getattr(self, '_handshake_drop_findings', None)
+        if meta is None:
+            meta = {}
+            self._handshake_drop_findings = meta
+        return meta
+
+    def _pass_can_decide_first_packet(self, rule: SuricataRule) -> bool:
+        """True for a pass rule that can decide a flow's first client packet:
+        an IP-only pass, or a packet pass whose only matching option is a
+        flow keyword without 'established'."""
+        if (rule.action or '').lower() != 'pass':
+            return False
+        if self.get_detailed_suricata_rule_type(rule) == 'SIG_TYPE_IPONLY':
+            return True
+        names, tokens = self._match_keywords_and_flow(rule)
+        if names != {'flow'} or not tokens:
+            return False
+        return tokens <= {'to_server', 'from_client', 'not_established', 'stateless'}
+
+    def _drop_shielded_handshake_findings(self, rules, conflicts, variables) -> None:
+        """Remove handshake-drop findings that an earlier pass rule makes moot.
+
+        The pairwise check cannot see a third rule. When a pass rule ABOVE the
+        handshake drop can decide the client's first packet for traffic that
+        overlaps both the drop and the application rule, that traffic's
+        handshake is allowed before the drop is reached, so the finding would
+        be misleading. This errs toward fewer findings: any such overlapping
+        earlier pass suppresses the finding.
+        """
+        meta = self._handshake_drop_meta()
+        if not meta:
+            return
+        actual = [r for r in rules if not getattr(r, 'is_comment', False)
+                  and not getattr(r, 'is_blank', False)]
+        kept = []
+        for f in conflicts.get('protocol_layering') or []:
+            entry = meta.get(id(f))
+            if entry is None:
+                kept.append(f)
+                continue
+            drop_rule, app_rule, drop_line = entry
+            shielded = False
+            for r in actual:
+                if rules.index(r) + 1 >= drop_line:
+                    break
+                if (self._pass_can_decide_first_packet(r)
+                        and self.networks_and_ports_overlap(r, drop_rule, variables)
+                        and self.networks_and_ports_overlap(r, app_rule, variables)):
+                    shielded = True
+                    break
+            if not shielded:
+                kept.append(f)
+        conflicts['protocol_layering'] = kept
+        meta.clear()
+
     def has_flow_keywords(self, rule: SuricataRule) -> bool:
         """Check if rule has any flow keywords that would mitigate protocol layering issues
         

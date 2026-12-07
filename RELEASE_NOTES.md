@@ -1,4 +1,11 @@
 # Release Notes
+## Version 2.14.2 - December 6, 2026
+### Rule Analyzer (v4.0.4): protocol-layering accuracy for IP-only and packet rules
+Protocol-layering findings now match how AWS Network Firewall evaluates rules in strict order, verified with live traffic. IP-only rules are inspected once per direction, on that direction's first packet. On that packet, IP-only and packet rules are resolved in file order.
+- **Handshake drops are now reported**: A `tcp` drop or reject with a flow option but no `established` (for example `flow:to_server` or `flow:stateless`) drops the TCP handshake, so `tls.sni`, `http.host` and other application-layer rules never match, in either file order. These were previously missed. The suggestion is to add `established` (for example `flow:established,to_server`).
+- **Pass above an IP-only drop**: No longer reported when the earlier pass decides the client's first packet and the drop can't match the server's reply. When the drop can match the reply (for example, servers inside `$HOME_NET`), the finding now explains that reply-direction block.
+- **File-order suggestions where order matters**: For an IP-only rule and a packet rule that both match the client's first packet, the report now says which rule decides that packet and suggests moving the other one above it, instead of saying reordering can't help. A drop placed above an IP-only pass is no longer reported, and an IP-only pass that is a narrower exception to a broader drop is Informational.
+- **Alerts and redundant drops**: An alert rule behind an IP-only drop is now Informational, because it still alerts once per blocked flow. Two overlapping drops are still reported as redundant, with corrected wording.
 ## Version 2.14.1 - November 17, 2026
 ### Analyze Traffic Costs enhancements
 - **Faster analysis**: CloudWatch queries now run in parallel, check for completion more often, and are sized from where the log records actually are, so empty stretches of the time range are skipped. Throttled requests are retried automatically.

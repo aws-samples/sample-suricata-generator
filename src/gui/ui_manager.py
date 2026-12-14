@@ -6,6 +6,7 @@ from typing import Optional
 from src.core.constants import SuricataConstants, classify_reference_arn, looks_like_valid_reference_arn, CONTAINER_ASSOCIATION_ARN_RE
 from src.core.suricata_rule import SuricataRule
 from src.core.category_protocols import category_keyword_options
+from src.analysis.effective_hits import SHADOWED_EXPLANATION, SHADOWED_TEST_MODE_NOTE
 from datetime import datetime, timedelta
 from src.aws.iam_feature_model import (
     build_policy_json as _build_iam_policy_json,
@@ -2139,6 +2140,146 @@ Would you like to run a complete analysis?"""
         return user_choice[0]
     
     # Phase 4: Results Window with Summary Tab
+    @staticmethod
+    def _test_mode_notice_colors():
+        """Colors of the test-mode notice: (background, text, border), light or
+        dark depending on the macOS appearance."""
+        import platform as _plat
+        import subprocess as _sp
+        is_dark = False
+        if _plat.system() == 'Darwin':
+            try:
+                result = _sp.run(['defaults', 'read', '-g', 'AppleInterfaceStyle'],
+                                 capture_output=True, text=True)
+                is_dark = 'Dark' in result.stdout
+            except Exception:
+                pass
+        if is_dark:
+            return {'bg': '#1f2a3a', 'fg': '#bcd7f5', 'border': '#4a90d9'}
+        return {'bg': '#e8f1fb', 'fg': '#1a365d', 'border': '#2b6cb0'}
+
+    def _add_test_mode_notice(self, parent, test_mode, pady=(0, 10)):
+        """Show the test-mode notice (Analyze Rule Usage) as a boxed block in
+        ``parent``. Returns the frame."""
+        from src.analysis.test_mode_usage import build_notice
+        notice = build_notice(test_mode)
+        colors = self._test_mode_notice_colors()
+        box = tk.Frame(parent, bg=colors['bg'], highlightbackground=colors['border'],
+                       highlightcolor=colors['border'], highlightthickness=1)
+        box.pack(fill=tk.X, pady=pady)
+        labels = []
+
+        def add(text, font, padx=(10, 10), pady_=(0, 0)):
+            label = tk.Label(box, text=text, bg=colors['bg'], fg=colors['fg'], font=font,
+                             justify=tk.LEFT, anchor='w', wraplength=900)
+            label.pack(fill=tk.X, padx=padx, pady=pady_)
+            labels.append(label)
+            return label
+
+        add("\u24d8 " + notice['title'], ("TkDefaultFont", 10, "bold"), pady_=(6, 2))
+        add(notice['intro'], ("TkDefaultFont", 9), pady_=(0, 2))
+        for line in notice['lines']:
+            add("\u2022 " + line, ("TkDefaultFont", 9), padx=(18, 10))
+        tk.Frame(box, height=4, bg=colors['bg']).pack(fill=tk.X)
+
+        def on_resize(event):
+            wrap = max(300, event.width - 40)
+            for label in labels:
+                label.configure(wraplength=wrap)
+
+        box.bind("<Configure>", on_resize)
+        return box
+
+    def _add_stats_test_mode_notice(self, main_frame, analysis_results, sids,
+                                    unused=False, multiple=False):
+        """Test-mode notice for the CloudWatch Statistics dialogs. Does nothing in
+        a Standard_Analysis. Makes the dialog taller to fit the notice."""
+        test_mode = analysis_results.get('test_mode')
+        if not test_mode:
+            return
+        import re as _re
+        from src.analysis.test_mode_usage import stats_notice_text, NOTICE_TITLE
+        colors = self._test_mode_notice_colors()
+        box = tk.Frame(main_frame, bg=colors['bg'], highlightbackground=colors['border'],
+                       highlightcolor=colors['border'], highlightthickness=1)
+        box.pack(fill=tk.X, pady=(0, 10))
+        tk.Label(box, text="\u24d8 " + NOTICE_TITLE, bg=colors['bg'], fg=colors['fg'],
+                 font=("TkDefaultFont", 9, "bold"), anchor='w').pack(fill=tk.X, padx=8, pady=(4, 0))
+        tk.Label(box, text=stats_notice_text(test_mode, sids, unused=unused, multiple=multiple),
+                 bg=colors['bg'], fg=colors['fg'], font=("TkDefaultFont", 9), justify=tk.LEFT,
+                 anchor='w', wraplength=400).pack(fill=tk.X, padx=8, pady=(0, 4))
+        try:
+            top = main_frame.winfo_toplevel()
+            top.update_idletasks()
+            match = _re.match(r'(\d+)x(\d+)', top.geometry())
+            if match:
+                top.geometry("%dx%d" % (int(match.group(1)), int(match.group(2)) + 80))
+        except tk.TclError:
+            pass
+
+    def _test_mode_report_notice(self, results):
+        """The test-mode notice for exported reports (ISO dates), or None in a
+        Standard_Analysis. One helper shared by every text and HTML export."""
+        test_mode = results.get('test_mode') if results else None
+        if not test_mode:
+            return None
+        from src.analysis.test_mode_usage import build_notice
+        info = dict(test_mode)
+        if info.get('last_test_export') is None:
+            info['last_test_export'] = self._get_last_test_export_date()
+        return build_notice(info, style='iso')
+
+    def _test_mode_report_text(self, results, lead_blank=False):
+        """Plain-text notice block for a report (empty string when not test mode)."""
+        notice = self._test_mode_report_notice(results)
+        if notice is None:
+            return ""
+        from src.analysis.test_mode_usage import notice_to_text
+        return ("\n" if lead_blank else "") + notice_to_text(notice)
+
+    def _with_test_mode_html(self, html, results):
+        """Insert the notice box after the report header (before the first
+        section). Returns ``html`` unchanged in a Standard_Analysis."""
+        notice = self._test_mode_report_notice(results)
+        if notice is None:
+            return html
+        from src.analysis.test_mode_usage import notice_to_html
+        box = notice_to_html(notice)
+        start = html.find('<div class="header">')
+        match = re.compile(r'</div>\s*</div>').search(html, start) if start >= 0 else None
+        if match is None:
+            body = html.find('<body>')
+            at = body + len('<body>') if body >= 0 else 0
+        else:
+            at = match.end()
+        return html[:at] + "\n    " + box + "\n" + html[at:]
+
+    def _get_last_test_export_date(self):
+        """Date of the newest test-mode export in the open file's change history
+        (saved .history file plus pending history), or None. Only when change
+        tracking is on."""
+        if not getattr(self.parent, 'tracking_enabled', False):
+            return None
+        from src.analysis.test_mode_usage import last_test_export_date
+        entries = list(getattr(self.parent, 'pending_history', None) or [])
+        try:
+            if self.parent.current_file:
+                history_filename = self.parent.current_file.replace('.suricata', '.history')
+                if not history_filename.endswith('.history'):
+                    history_filename += '.history'
+            else:
+                import tempfile
+                temp_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'user_files')
+                if not os.path.exists(temp_dir):
+                    temp_dir = tempfile.gettempdir()
+                history_filename = os.path.join(temp_dir, '_unsaved_.history')
+            if os.path.exists(history_filename):
+                from src.managers.revision_manager import RevisionManager
+                entries.extend(RevisionManager(history_filename).changes)
+        except Exception:
+            pass
+        return last_test_export_date(entries)
+
     def show_usage_results_window(self, analysis_results):
         """Display CloudWatch analysis results window with Summary tab
         
@@ -2237,6 +2378,12 @@ Would you like to run a complete analysis?"""
                     sid_stats[sid]['days_since_last_modified'] = (datetime.now().date() - last_mod_date).days
                 elif sid_stats[sid].get('days_since_last_modified') is None:
                     sid_stats[sid]['days_since_last_modified'] = age
+        
+        # Test-mode notice (only in a Test_Mode_Analysis): visible above every tab
+        test_mode_info = analysis_results.get('test_mode')
+        if test_mode_info:
+            test_mode_info['last_test_export'] = self._get_last_test_export_date()
+            self._add_test_mode_notice(main_frame, test_mode_info)
         
         # Tab notebook
         notebook = ttk.Notebook(main_frame)
@@ -2445,7 +2592,10 @@ Would you like to run a complete analysis?"""
             ("High-Traffic Rules (≥10 hits/day):", categories['high'], "#2E7D32"),
             ("Unlogged Rules (n/a):", categories.get('unlogged', 0), "#9E9E9E")
         ]
-        
+        if categories.get('shadowed', 0) > 0:
+            stats_data.insert(1, ("Shadowed Rules (matched, never decided):",
+                                  categories['shadowed'], "#5C6BC0"))
+
         for i, (label, count, color) in enumerate(stats_data):
             ttk.Label(stats_grid, text=label, font=("TkDefaultFont", 10, "bold")).grid(
                 row=i, column=0, sticky=tk.W, pady=5, padx=(0, 10))
@@ -2594,6 +2744,10 @@ Would you like to run a complete analysis?"""
             # Build reverse mapping: SID -> message for local file rules
             local_file_rules_all = analysis_results.get('local_file_rules', {}) if 'local_file_rules' in analysis_results else {}
             
+            is_shadowed = title.startswith("Shadowed")
+            rule_noun = "shadowed rules" if is_shadowed else "unused rules"
+            comment_prefix = "# [SHADOWED] " if is_shadowed else "# [UNUSED] "
+            
             sub_tab = ttk.Frame(parent_notebook)
             parent_notebook.add(sub_tab, text=f"{title} ({len(sids_list)})")
             
@@ -2613,7 +2767,17 @@ Would you like to run a complete analysis?"""
             tree_container.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
             
             columns = ("☐", "Line", "SID", "Message", "Age of Rule (days)", "Last Modified", "Source")
+            if is_shadowed:
+                # Appended last so the column indexes the handlers rely on do not move
+                columns = columns + ("Logged Hits",)
             tree = ttk.Treeview(tree_container, columns=columns, show="headings", height=10)
+            
+            def with_logged(values, sid):
+                """Add the Logged Hits value to a row of the Shadowed sub-tab."""
+                if not is_shadowed:
+                    return values
+                logged = sid_stats.get(sid, {}).get('logged_hits', 0)
+                return tuple(values) + (f"{logged:,}",)
             
             tree.heading("☐", text="☐")
             tree.heading("Line", text="Line", command=lambda: self._sort_treeview(tree, "Line", False))
@@ -2630,6 +2794,10 @@ Would you like to run a complete analysis?"""
             tree.column("Age of Rule (days)", width=120, stretch=False)
             tree.column("Last Modified", width=110, stretch=False)
             tree.column("Source", width=130, stretch=False)
+            if is_shadowed:
+                tree.heading("Logged Hits", text="Logged Hits",
+                             command=lambda: self._sort_treeview(tree, "Logged Hits", False))
+                tree.column("Logged Hits", width=90, stretch=False, anchor=tk.E)
             
             # Scrollbars
             v_scrollbar = ttk.Scrollbar(tree_container, orient=tk.VERTICAL, command=tree.yview)
@@ -2722,6 +2890,15 @@ Would you like to run a complete analysis?"""
                         )
                         color = "#2E7D32"  # Green
                         
+                elif is_shadowed:
+                    # Shadowed sub-tab is empty: the same explanation as when it has rows
+                    icon = "ℹ️"
+                    title_text = "No Shadowed Rules"
+                    explanation = SHADOWED_EXPLANATION
+                    if analysis_results.get('test_mode'):
+                        explanation += "\n\n" + SHADOWED_TEST_MODE_NOTE
+                    color = "#2E7D32"  # Green
+                    
                 else:
                     # Unknown Age sub-tab is empty
                     icon = "ℹ️"
@@ -2787,7 +2964,7 @@ Would you like to run a complete analysis?"""
                             
                             source_label = "(current file)"
                             tree.insert("", tk.END, 
-                                      values=("☐", line_num, sid, message, days_str, last_mod_str, source_label),
+                                      values=with_logged(("☐", line_num, sid, message, days_str, last_mod_str, source_label), sid),
                                       tags=("row_color",))
                     else:
                         # Local file rule - read-only, no checkbox
@@ -2822,8 +2999,18 @@ Would you like to run a complete analysis?"""
                         
                         # No checkbox for local file rules, line shows "—"
                         tree.insert("", tk.END, 
-                                  values=("", "—", sid, message, days_str, last_mod_str, source_filename),
+                                  values=with_logged(("", "—", sid, message, days_str, last_mod_str, source_filename), sid),
                                   tags=("local_file_row",))
+                
+                if is_shadowed:
+                    # The explanation sits below the rows
+                    explain_frame = ttk.Frame(content_frame)
+                    explain_frame.pack(fill=tk.X, pady=(0, 5))
+                    ttk.Label(explain_frame, text="ℹ️ Shadowed Rules",
+                              font=("TkDefaultFont", 10, "bold")).pack(anchor=tk.W)
+                    ttk.Label(explain_frame, text=SHADOWED_EXPLANATION,
+                              font=("TkDefaultFont", 9), justify=tk.LEFT,
+                              wraplength=700).pack(anchor=tk.W, pady=(2, 0))
             
             # Checkbox toggle handler - only for current file rules
             def on_tree_click(event):
@@ -3027,7 +3214,7 @@ Would you like to run a complete analysis?"""
                     # Confirm deletion
                     response = messagebox.askyesno(
                         "Confirm Deletion",
-                        f"Delete {len(checked_sids)} unused rules?\n\n"
+                        f"Delete {len(checked_sids)} {rule_noun}?\n\n"
                         "This will permanently remove them from the rule group."
                     )
                     
@@ -3045,16 +3232,16 @@ Would you like to run a complete analysis?"""
                         # Close results window and show success
                         results_window.destroy()
                         messagebox.showinfo("Success", 
-                                          f"Deleted {len(checked_sids)} unused rules.\n\n"
+                                          f"Deleted {len(checked_sids)} {rule_noun}.\n\n"
                                           "Run analysis again to see updated results.")
                 
                 elif action == "Comment Out Selected":
                     # Confirm comment out
                     response = messagebox.askyesno(
                         "Confirm Comment Out",
-                        f"Comment out {len(checked_sids)} unused rules?\n\n"
+                        f"Comment out {len(checked_sids)} {rule_noun}?\n\n"
                         "This will disable them but keep them in the rule group.\n"
-                        "Rules will be prefixed with '# [UNUSED] ' for easy searching."
+                        f"Rules will be prefixed with '{comment_prefix}' for easy searching."
                     )
                     
                     if response:
@@ -3067,7 +3254,7 @@ Would you like to run a complete analysis?"""
                                 # Convert to comment with [UNUSED] prefix
                                 rule_text = rule.to_string()
                                 rule.is_comment = True
-                                rule.comment_text = f"# [UNUSED] {rule_text}"
+                                rule.comment_text = f"{comment_prefix}{rule_text}"
                         
                         self.parent.refresh_table()
                         self.parent.modified = True
@@ -3075,7 +3262,7 @@ Would you like to run a complete analysis?"""
                         # Close results window and show success
                         results_window.destroy()
                         messagebox.showinfo("Success", 
-                                          f"Commented out {len(checked_sids)} unused rules.\n\n"
+                                          f"Commented out {len(checked_sids)} {rule_noun}.\n\n"
                                           "Run analysis again to see updated results.")
             
             ttk.Button(controls_frame, text="Apply Action", 
@@ -3086,6 +3273,8 @@ Would you like to run a complete analysis?"""
                 # Determine confidence level from title
                 if 'Confirmed' in title:
                     conf_level = 'confirmed'
+                elif is_shadowed:
+                    conf_level = 'shadowed'
                 elif 'Recently' in title:
                     conf_level = 'recent'
                 else:
@@ -3110,13 +3299,18 @@ Would you like to run a complete analysis?"""
             
             return sub_tab
         
-        # Create the 3 sub-tabs
+        # Shadowed pass rules: matched, but every line was decided by an earlier rule
+        shadowed_sids_list = sorted(analysis_results.get('shadowed_sids', set()))
+        
+        # Create the 4 sub-tabs
         create_unused_sub_tab(unused_sub_notebook, "Confirmed Unused", 
                              confirmed_sids, "#FFEBEE")  # Light red
         create_unused_sub_tab(unused_sub_notebook, "Recently Deployed", 
                              recent_sids, "#FFF9C4")  # Light yellow
         create_unused_sub_tab(unused_sub_notebook, "Unknown Age", 
                              never_observed_sids, "#F5F5F5")  # Light gray
+        create_unused_sub_tab(unused_sub_notebook, "Shadowed",
+                             shadowed_sids_list, "#E3EAF2")  # Light blue-grey
         
         # Tab 3: Low-Frequency Rules (Phase 6)
         low_freq_tab = ttk.Frame(notebook)
@@ -4099,6 +4293,7 @@ Would you like to run a complete analysis?"""
                 with open(filename, 'w', encoding='utf-8') as f:
                     f.write("Rule Effectiveness Analysis\n")
                     f.write("=" * 60 + "\n\n")
+                    f.write(self._test_mode_report_text(analysis_results))
                     f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
                     f.write(f"Time Range: Last {analysis_results['time_range_days']} days\n\n")
                     
@@ -4172,7 +4367,7 @@ Would you like to run a complete analysis?"""
         chart_canvas.pack()
         
         # Draw the chart (pass notebook for clickable navigation)
-        self._draw_tiers_chart(chart_canvas, analysis_results['categories'], 
+        self._draw_tiers_chart(chart_canvas, self._tier_counts(analysis_results['categories']), 
                               analysis_results['total_rules'], notebook)
         
         # Tier Definitions panel
@@ -4182,9 +4377,10 @@ Would you like to run a complete analysis?"""
         defs_grid = ttk.Frame(defs_frame)
         defs_grid.pack(padx=15, pady=15)
         
-        categories = analysis_results['categories']
+        raw_categories = analysis_results['categories']
+        categories = self._tier_counts(raw_categories)
         total_rules = analysis_results['total_rules']
-        
+
         # Use only logged rules for percentage calculation (same as chart)
         # This ensures percentages match the tier chart exactly
         unlogged_count = categories.get('unlogged', 0)
@@ -4209,6 +4405,11 @@ Would you like to run a complete analysis?"""
             label_text = f"{name} ({criteria}): {count} rules ({pct:.1f}%)"
             ttk.Label(defs_grid, text=label_text, font=("TkDefaultFont", 10),
                      foreground=color).grid(row=i, column=1, sticky=tk.W, pady=5)
+            if name == "Unused" and raw_categories.get('shadowed', 0) > 0:
+                ttk.Label(defs_grid,
+                          text=f"Includes {raw_categories['shadowed']} shadowed rules.",
+                          font=("TkDefaultFont", 9), foreground="#5C6BC0").grid(
+                    row=i, column=2, sticky=tk.W, pady=5, padx=(10, 0))
         
         # Distribution Analysis panel
         dist_frame = ttk.LabelFrame(tiers_content, text="Distribution Analysis")
@@ -4220,7 +4421,8 @@ Would you like to run a complete analysis?"""
         # Calculate metrics
         active_rules = categories['medium'] + categories['high']
         active_pct = (active_rules / total_rules * 100) if total_rules > 0 else 0
-        unused_pct = (categories['unused'] / total_rules * 100) if total_rules > 0 else 0
+        # Removal advice counts only the unused rules, not the shadowed ones
+        unused_pct = (raw_categories['unused'] / total_rules * 100) if total_rules > 0 else 0
         low_freq_pct = (categories['low_freq'] / total_rules * 100) if total_rules > 0 else 0
         
         # Calculate traffic concentration for high tier
@@ -4485,6 +4687,7 @@ Would you like to run a complete analysis?"""
                         ("Percentage of traffic:", f"{stats.get('percent', 0.0):.2f}%"),
                         ("Hits per day:", f"{stats.get('hits_per_day', 0.0):.1f} avg"),
                     ]
+                    self._insert_logged_hits(stat_items, stats)
 
                     if stats.get('last_hit_days') is not None:
                         stat_items.append(("Last hit:", f"{stats['last_hit_days']} days ago"))
@@ -4577,6 +4780,7 @@ Would you like to run a complete analysis?"""
                             ("Percentage of traffic:", f"{stats.get('percent', 0.0):.2f}%"),
                             ("Hits per day:", f"{stats.get('hits_per_day', 0.0):.1f} avg"),
                         ]
+                        self._insert_logged_hits(stat_items, stats)
 
                         if stats.get('last_hit_days') is not None:
                             stat_items.append(("Last hit:", f"{stats['last_hit_days']} days ago"))
@@ -4694,6 +4898,7 @@ Would you like to run a complete analysis?"""
                         ("Percentage of traffic:", f"{stats.get('percent', 0.0):.2f}%"),
                         ("Hits per day:", f"{stats.get('hits_per_day', 0.0):.1f} avg"),
                     ]
+                    self._insert_logged_hits(stat_items, stats)
 
                     if stats.get('last_hit_days') is not None:
                         last_hit_days = stats['last_hit_days']
@@ -4734,7 +4939,7 @@ Would you like to run a complete analysis?"""
                         ttk.Label(row, text=value).pack(side=tk.LEFT)
 
                     # Category
-                    category = stats.get('category', 'Unknown')
+                    category = self._category_label(stats.get('category', 'Unknown'))
                     ttk.Label(result_panel, text=f"Category: {category}",
                              font=("TkDefaultFont", 10, "bold")).pack(anchor=tk.W, pady=(15, 10))
 
@@ -4765,8 +4970,8 @@ Would you like to run a complete analysis?"""
 
                     # Determine which tab to link to based on category
                     tab_index = None
-                    if 'unused' in category.lower():
-                        tab_index = 2  # Unused tab
+                    if 'unused' in category.lower() or 'shadowed' in category.lower():
+                        tab_index = 2  # Unused tab (the Shadowed sub-tab is part of it)
                     elif 'low-frequency' in category.lower() or 'low_freq' in category.lower():
                         tab_index = 3  # Low-Frequency tab
                     elif 'high' in category.lower() or 'critical' in category.lower():
@@ -6025,6 +6230,7 @@ Would you like to run a complete analysis?"""
         with open(filename, 'w', encoding='utf-8') as f:
             f.write("RULE USAGE ANALYSIS REPORT\n")
             f.write("=" * 70 + "\n\n")
+            f.write(self._test_mode_report_text(results))
             
             # Metadata
             f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
@@ -6056,6 +6262,8 @@ Would you like to run a complete analysis?"""
             total = results['total_rules']
             
             f.write(f"Unused (0 hits):          {categories['unused']:,} rules ({categories['unused']/total*100:.1f}%)\n")
+            if categories.get('shadowed', 0) > 0:
+                f.write(f"Shadowed (matched, never decided): {categories['shadowed']:,} rules ({categories['shadowed']/total*100:.1f}%)\n")
             f.write(f"Low-frequency (<10 hits): {categories['low_freq']:,} rules ({categories['low_freq']/total*100:.1f}%)\n")
             f.write(f"Medium (10-99 hits):      {categories['medium']:,} rules ({categories['medium']/total*100:.1f}%)\n")
             f.write(f"High (100+ hits):         {categories['high']:,} rules ({categories['high']/total*100:.1f}%)\n\n")
@@ -6118,7 +6326,7 @@ Would you like to run a complete analysis?"""
         html = self._generate_summary_html(results)
         
         with open(filename, 'w', encoding='utf-8') as f:
-            f.write(html)
+            f.write(self._with_test_mode_html(html, results))
     
     def _generate_summary_html(self, results):
         """Generate HTML report for Summary tab
@@ -6135,6 +6343,12 @@ Would you like to run a complete analysis?"""
         categories = results['categories']
         total = results['total_rules']
         health_score = results['health_score']
+        shadowed_box = ''
+        if categories.get('shadowed', 0) > 0:
+            shadowed_box = (
+                '<div class="stat-box"><div class="stat-label">Shadowed Rules</div>'
+                f'<div class="stat-value">{categories["shadowed"]}</div>'
+                f'<div class="stat-label">{categories["shadowed"]/total*100:.1f}%</div></div>')
         
         # Determine health status and color
         if health_score >= 80:
@@ -6300,6 +6514,7 @@ Would you like to run a complete analysis?"""
             <div class="stat-value">{categories['unused']}</div>
             <div class="stat-label">{categories['unused']/total*100:.1f}%</div>
         </div>
+        {shadowed_box}
         <div class="stat-box">
             <div class="stat-label">Low-Frequency</div>
             <div class="stat-value">{categories['low_freq']}</div>
@@ -6410,7 +6625,8 @@ Would you like to run a complete analysis?"""
             title=f"Export {confidence_level.replace('_', ' ').title()} Rules",
             defaultextension=default_ext,
             filetypes=filetypes,
-            initialfile=f"unused_rules_{filename_suffix}"
+            initialfile=("shadowed_rules" if confidence_level == 'shadowed'
+                         else f"unused_rules_{filename_suffix}")
         )
         
         if not filename:
@@ -6430,13 +6646,20 @@ Would you like to run a complete analysis?"""
     def _export_unused_text(self, filename, unused_sids, confidence_level, results):
         """Export unused rules as plain text"""
         with open(filename, 'w', encoding='utf-8') as f:
-            f.write("UNUSED RULES EXPORT\n")
+            shadowed = confidence_level == 'shadowed'
+            sid_stats_all = results.get('sid_stats', {})
+
+            def logged_suffix(sid):
+                return f" {sid_stats_all.get(sid, {}).get('logged_hits', 0):,}" if shadowed else ""
+
+            f.write("SHADOWED RULES EXPORT\n" if shadowed else "UNUSED RULES EXPORT\n")
             f.write("=" * 70 + "\n\n")
+            f.write(self._test_mode_report_text(results))
             
             f.write(f"Confidence Level: {confidence_level.replace('_', ' ').title()}\n")
             f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
             f.write(f"Analysis Period: Last {results['time_range_days']} days\n")
-            f.write(f"Total Unused Rules: {len(unused_sids)}\n\n")
+            f.write(f"Total {'Shadowed' if shadowed else 'Unused'} Rules: {len(unused_sids)}\n\n")
             
             # Description by confidence level
             min_days = results.get('min_days_in_production', 14)
@@ -6444,6 +6667,10 @@ Would you like to run a complete analysis?"""
                 f.write(f"These rules are ≥{min_days} days old with 0 hits - safe to remove.\n\n")
             elif confidence_level == 'recent':
                 f.write(f"These rules are <{min_days} days old with 0 hits - too new to judge.\n\n")
+            elif shadowed:
+                f.write(SHADOWED_EXPLANATION + "\n\n")
+                if results.get('test_mode') and not unused_sids:
+                    f.write(SHADOWED_TEST_MODE_NOTE + "\n\n")
             else:
                 f.write("These rules have unknown age with 0 hits - manual review recommended.\n\n")
             
@@ -6456,9 +6683,10 @@ Would you like to run a complete analysis?"""
                     f.write(f"  {source_label}: {source_count:,} rules\n")
                 f.write("\n")
             
-            f.write("UNUSED RULES LIST\n")
+            f.write("SHADOWED RULES LIST\n" if shadowed else "UNUSED RULES LIST\n")
             f.write("-" * 70 + "\n")
-            f.write(f"{'Line':<6} {'SID':<8} {'Age':<8} {'Source':<25} {'Message':<40}\n")
+            f.write(f"{'Line':<6} {'SID':<8} {'Age':<8} {'Source':<25} {'Message':<40}"
+                    + (f" {'Logged Hits':<12}" if shadowed else "") + "\n")
             f.write("-" * 70 + "\n")
             
             sid_stats = results.get('sid_stats', {})
@@ -6479,7 +6707,7 @@ Would you like to run a complete analysis?"""
                     message = rule.message[:40] + "..." if len(rule.message) > 40 else rule.message
                     source_display = source_label[:23] + '..' if len(source_label) > 25 else source_label
                     
-                    f.write(f"{line_num:<6} {sid:<8} {days_str:<8} {source_display:<25} {message:<40}\n")
+                    f.write(f"{line_num:<6} {sid:<8} {days_str:<8} {source_display:<25} {message:<40}{logged_suffix(sid)}\n")
                 elif sid in local_file_rules_text:
                     # Local file rule not in current editor
                     stat = sid_stats.get(sid, {})
@@ -6492,7 +6720,7 @@ Would you like to run a complete analysis?"""
                     msg_match = re.search(r'msg:"([^"]*)"', rule_text)
                     message = msg_match.group(1)[:40] if msg_match else ''
                     
-                    f.write(f"{'—':<6} {sid:<8} {days_str:<8} {source_display:<25} {message:<40}\n")
+                    f.write(f"{'—':<6} {sid:<8} {days_str:<8} {source_display:<25} {message:<40}{logged_suffix(sid)}\n")
             
             # Statistics
             f.write("\n")
@@ -6528,14 +6756,22 @@ Would you like to run a complete analysis?"""
         elif confidence_level == 'recent':
             description = f"These rules are <{min_days} days old with 0 hits - too new to judge."
             bg_color = "#FFF9C4"
+        elif confidence_level == 'shadowed':
+            description = SHADOWED_EXPLANATION
+            if results.get('test_mode') and not unused_sids:
+                description += " " + SHADOWED_TEST_MODE_NOTE
+            bg_color = "#E3EAF2"
         else:
             description = "These rules have unknown age with 0 hits - manual review recommended."
             bg_color = "#F5F5F5"
+        shadowed = confidence_level == 'shadowed'
+        list_title = "Shadowed Rules" if shadowed else "Unused Rules"
+        logged_th = "<th>Logged Hits</th>" if shadowed else ""
         
         html = f'''<!DOCTYPE html>
 <html>
 <head>
-    <title>Unused Rules Export - {confidence_level.replace('_', ' ').title()}</title>
+    <title>{list_title} Export{'' if shadowed else ' - ' + confidence_level.replace('_', ' ').title()}</title>
     <meta charset="UTF-8">
     <style>
         body {{
@@ -6584,16 +6820,16 @@ Would you like to run a complete analysis?"""
 </head>
 <body>
     <div class="header">
-        <div class="title">Unused Rules - {confidence_level.replace('_', ' ').title()}</div>
+        <div class="title">{list_title}{'' if shadowed else ' - ' + confidence_level.replace('_', ' ').title()}</div>
         <div class="meta">
             <strong>Generated:</strong> {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}<br>
             <strong>Analysis Period:</strong> Last {results['time_range_days']} days<br>
-            <strong>Total Unused Rules:</strong> {len(unused_sids)}<br>
+            <strong>Total {list_title}:</strong> {len(unused_sids)}<br>
             <strong>Description:</strong> {description}
         </div>
     </div>
     
-    <h2>Unused Rules List</h2>
+    <h2>{list_title} List</h2>
     <table>
         <thead>
             <tr>
@@ -6602,12 +6838,18 @@ Would you like to run a complete analysis?"""
                 <th>Age</th>
                 <th>Source</th>
                 <th>Message</th>
+                {logged_th}
             </tr>
         </thead>
         <tbody>'''
         
         local_file_rules_text = results.get('local_file_rules_text', {})
         
+        def logged_td(sid):
+            if not shadowed:
+                return ""
+            return f"<td>{sid_stats.get(sid, {}).get('logged_hits', 0):,}</td>"
+
         for sid in sorted(unused_sids):
             source_label = self._get_source_label_for_sid(sid, results)
             
@@ -6628,6 +6870,7 @@ Would you like to run a complete analysis?"""
                 <td>{days_str}</td>
                 <td>{source_label}</td>
                 <td>{message}</td>
+                {logged_td(sid)}
             </tr>'''
             elif sid in local_file_rules_text:
                 # Local file rule
@@ -6646,6 +6889,7 @@ Would you like to run a complete analysis?"""
                 <td>{days_str}</td>
                 <td>{source_label}</td>
                 <td>{message}</td>
+                {logged_td(sid)}
             </tr>'''
         
         html += f'''
@@ -6659,7 +6903,7 @@ Would you like to run a complete analysis?"""
 </html>'''
         
         with open(filename, 'w', encoding='utf-8') as f:
-            f.write(html)
+            f.write(self._with_test_mode_html(html, results))
     
     def _export_low_frequency_rules(self, results):
         """Export low-frequency rules
@@ -6714,6 +6958,7 @@ Would you like to run a complete analysis?"""
         with open(filename, 'w', encoding='utf-8') as f:
             f.write("LOW-FREQUENCY RULES EXPORT\n")
             f.write("=" * 70 + "\n\n")
+            f.write(self._test_mode_report_text(results))
             
             f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
             f.write(f"Analysis Period: Last {results['time_range_days']} days\n")
@@ -6946,7 +7191,7 @@ Would you like to run a complete analysis?"""
 </html>'''
         
         with open(filename, 'w', encoding='utf-8') as f:
-            f.write(html)
+            f.write(self._with_test_mode_html(html, results))
     
     def _export_tiers_chart(self, results):
         """Export tier distribution chart
@@ -6992,12 +7237,13 @@ Would you like to run a complete analysis?"""
         with open(filename, 'w', encoding='utf-8') as f:
             f.write("EFFICIENCY TIERS DISTRIBUTION\n")
             f.write("=" * 70 + "\n\n")
+            f.write(self._test_mode_report_text(results))
             
             f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
             f.write(f"Analysis Period: Last {results['time_range_days']} days\n")
             f.write(f"Total Rules: {results['total_rules']:,}\n\n")
             
-            categories = results['categories']
+            categories = self._tier_counts(results['categories'])
             total = results['total_rules']
             
             f.write("TIER DISTRIBUTION\n")
@@ -7018,7 +7264,9 @@ Would you like to run a complete analysis?"""
                 bar_len = int((count / total * max_width)) if total > 0 else 0
                 bar = "█" * bar_len + "░" * (max_width - bar_len)
                 f.write(f"{emoji} {name:<30} [{bar}] {count:,} ({pct:.1f}%)\n")
-            
+
+            if results['categories'].get('shadowed', 0) > 0:
+                f.write(f"   (Unused includes {results['categories']['shadowed']} shadowed rules.)\n")
             f.write("\n")
             
             # Analysis
@@ -7049,7 +7297,7 @@ Would you like to run a complete analysis?"""
         from src.core.version import get_main_version
         version_str = get_main_version()
         
-        categories = results['categories']
+        categories = self._tier_counts(results['categories'])
         total = results['total_rules']
         
         html = f'''<!DOCTYPE html>
@@ -7141,10 +7389,14 @@ Would you like to run a complete analysis?"""
             ("🟢", "High", "≥10 hits/day", categories['high'])
         ]
         
+        shadowed_note = ""
+        if results['categories'].get('shadowed', 0) > 0:
+            shadowed_note = f" Includes {results['categories']['shadowed']} shadowed rules."
         for emoji, name, criteria, count in tier_defs:
             pct = (count / total * 100) if total > 0 else 0
+            extra = shadowed_note if name == "Unused" else ""
             html += f'''
-        <li>{emoji} <strong>{name}</strong> ({criteria}): {count:,} rules ({pct:.1f}%)</li>'''
+        <li>{emoji} <strong>{name}</strong> ({criteria}): {count:,} rules ({pct:.1f}%){extra}</li>'''
         
         html += f'''
     </ul>
@@ -7156,7 +7408,7 @@ Would you like to run a complete analysis?"""
 </html>'''
         
         with open(filename, 'w', encoding='utf-8') as f:
-            f.write(html)
+            f.write(self._with_test_mode_html(html, results))
     
     def _export_search_result(self, sid, stats, results):
         """Export individual SID search result
@@ -7217,11 +7469,12 @@ Would you like to run a complete analysis?"""
         if not rule and not rule_text_str:
             return
         
-        category = stats.get('category', 'Unknown')
-        
+        category = self._category_label(stats.get('category', 'Unknown'))
+
         with open(filename, 'w', encoding='utf-8') as f:
             f.write(f"SID {sid} STATISTICS\n")
             f.write("=" * 70 + "\n\n")
+            f.write(self._test_mode_report_text(results))
             
             f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
             f.write(f"Analysis Period: Last {results['time_range_days']} days\n")
@@ -7230,6 +7483,9 @@ Would you like to run a complete analysis?"""
             f.write("USAGE STATISTICS\n")
             f.write("-" * 70 + "\n")
             f.write(f"Total hits: {stats.get('hits', 0):,}\n")
+            logged_text = self._logged_hits_text(stats)
+            if logged_text:
+                f.write(f"Logged hits: {logged_text}\n")
             f.write(f"Percentage of traffic: {stats.get('percent', 0.0):.2f}%\n")
             f.write(f"Hits per day: {stats.get('hits_per_day', 0.0):.1f} avg\n")
             
@@ -7297,8 +7553,8 @@ Would you like to run a complete analysis?"""
         if not rule and not rule_text_str:
             return
         
-        category = stats.get('category', 'Unknown')
-        
+        category = self._category_label(stats.get('category', 'Unknown'))
+
         html = f'''<!DOCTYPE html>
 <html>
 <head>
@@ -7442,7 +7698,7 @@ Would you like to run a complete analysis?"""
 </html>'''
         
         with open(filename, 'w', encoding='utf-8') as f:
-            f.write(html)
+            f.write(self._with_test_mode_html(html, results))
     
     def _export_unlogged_text(self, filename, unlogged_sids, results):
         """Export unlogged rules as plain text"""
@@ -7451,6 +7707,7 @@ Would you like to run a complete analysis?"""
         with open(filename, 'w', encoding='utf-8') as f:
             f.write("UNLOGGED RULES EXPORT\n")
             f.write("=" * 70 + "\n\n")
+            f.write(self._test_mode_report_text(results))
             
             f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
             f.write(f"Total Unlogged Rules: {len(unlogged_sids)}\n\n")
@@ -7679,7 +7936,7 @@ Would you like to run a complete analysis?"""
 </html>'''
         
         with open(filename, 'w', encoding='utf-8') as f:
-            f.write(html)
+            f.write(self._with_test_mode_html(html, results))
     
     def _sort_treeview(self, tree, col, reverse):
         """Sort treeview by column (helper for sortable columns)
@@ -7696,7 +7953,7 @@ Would you like to run a complete analysis?"""
         def get_sort_key(val_item_tuple):
             val = val_item_tuple[0]
             # Try to convert to numeric for Line, SID, Hits columns (integers)
-            if col in ["Line", "SID", "Hits"]:
+            if col in ["Line", "SID", "Hits", "Logged Hits"]:
                 try:
                     return int(val.replace(',', ''))  # Remove commas for numeric comparison
                 except (ValueError, TypeError):
@@ -7773,6 +8030,30 @@ Would you like to run a complete analysis?"""
                     # BUG FIX #9: Cannot set command=None in tkinter - omit command parameter instead
                     tree.heading(column, text=column)
     
+    @staticmethod
+    def _category_label(category):
+        """Display label for a category value ('shadowed' reads 'Shadowed')."""
+        if isinstance(category, str) and category.lower() == 'shadowed':
+            return 'Shadowed'
+        return category
+
+    @staticmethod
+    def _logged_hits_text(stats):
+        """'1,204 (0 took effect, 1,204 decided by an earlier rule)' for a pass rule
+        with overridden lines, or None."""
+        overridden = stats.get('overridden_hits', 0)
+        if not overridden:
+            return None
+        logged = stats.get('logged_hits', overridden)
+        return (f"{logged:,} ({stats.get('hits', 0):,} took effect, "
+                f"{overridden:,} decided by an earlier rule)")
+
+    def _insert_logged_hits(self, stat_items, stats, label="Logged hits:"):
+        """Add the Logged hits line right after the first (hits) line."""
+        text = self._logged_hits_text(stats)
+        if text:
+            stat_items.insert(1, (label, text))
+
     def _generate_sid_interpretation(self, stats, category, analysis_results):
         """Generate interpretation text for a searched SID
         
@@ -7788,10 +8069,15 @@ Would you like to run a complete analysis?"""
         percent = stats.get('percent', 0.0)
         last_hit_days = stats.get('last_hit_days')
         hits_per_day = stats.get('hits_per_day', 0.0)
-        
+
         interpretation = ""
-        
-        if hits == 0:
+
+        if isinstance(category, str) and category.lower() == 'shadowed':
+            logged = stats.get('logged_hits', 0)
+            interpretation = (f"• This pass rule matched {logged:,} times, but every match was "
+                              "decided by an earlier drop or reject rule\n"
+                              "• Its hits are not counted in these results")
+        elif hits == 0:
             interpretation = "• This rule has not triggered during the analysis period\n"
             interpretation += "• It may be unused or redundant\n"
             interpretation += "• Consider reviewing for removal or modification"
@@ -7841,6 +8127,14 @@ Would you like to run a complete analysis?"""
         
         return interpretation
     
+    @staticmethod
+    def _tier_counts(categories):
+        """Category counts for the Tiers views: shadowed rules (no effective hits)
+        are counted in the Unused (0 hits) tier. Returns a new dict."""
+        counts = dict(categories)
+        counts['unused'] = counts.get('unused', 0) + counts.get('shadowed', 0)
+        return counts
+
     def _draw_tiers_chart(self, canvas, categories, total_rules, notebook):
         """Draw horizontal stacked bar chart showing tier distribution with clickable sections
         
@@ -13191,6 +13485,8 @@ Would you like to run a complete analysis?"""
                  font=("TkDefaultFont", 9, "bold")).pack(anchor=tk.W)
         ttk.Label(main_frame, text=rule.message, 
                  font=("TkDefaultFont", 9)).pack(anchor=tk.W, pady=(0, 10))
+        self._add_stats_test_mode_notice(main_frame, analysis_results, [rule.sid],
+                                         unused=not stats.get('hits', 0), multiple=True)
         
         ttk.Separator(main_frame, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=10)
         
@@ -13208,6 +13504,7 @@ Would you like to run a complete analysis?"""
             ("% of Traffic:", f"{stats.get('percent', 0.0):.2f}%"),
             ("Hits/Day Avg:", f"{stats.get('hits_per_day', 0.0):.1f}"),
         ]
+        self._insert_logged_hits(stat_items, stats, "Logged Hits:")
         
         if stats.get('last_hit_days') is not None:
             stat_items.append(("Last Hit:", f"{stats['last_hit_days']} days ago"))
@@ -13224,7 +13521,7 @@ Would you like to run a complete analysis?"""
         ttk.Separator(main_frame, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=10)
         
         # Category
-        category = stats.get('category', 'Unknown')
+        category = self._category_label(stats.get('category', 'Unknown'))
         ttk.Label(main_frame, text=f"Category: {category}",
                  font=("TkDefaultFont", 10, "bold")).pack(anchor=tk.W, pady=(0, 10))
         
@@ -13321,6 +13618,7 @@ Would you like to run a complete analysis?"""
                  font=("TkDefaultFont", 9, "bold")).pack(anchor=tk.W)
         ttk.Label(main_frame, text=rule.message, 
                  font=("TkDefaultFont", 9)).pack(anchor=tk.W, pady=(0, 10))
+        self._add_stats_test_mode_notice(main_frame, analysis_results, [rule.sid], unused=True, multiple=True)
         
         ttk.Separator(main_frame, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=10)
         
@@ -13338,6 +13636,7 @@ Would you like to run a complete analysis?"""
         days = rule_stat.get('days_in_production')
         
         stat_items = [("Total Hits:", "0")]
+        self._insert_logged_hits(stat_items, rule_stat, "Logged Hits:")
         if days is not None:
             stat_items.append(("Age of Rule:", f"{days} days"))
         
@@ -13358,6 +13657,9 @@ Would you like to run a complete analysis?"""
         else:
             category_text = "Category: Unused (Recently Deployed) ⚠️"
         
+        if rule_stat.get('category') == 'shadowed':
+            category_text = "Category: Shadowed"
+
         ttk.Label(main_frame, text=category_text,
                  font=("TkDefaultFont", 10, "bold")).pack(anchor=tk.W, pady=(0, 10))
         
@@ -13620,8 +13922,15 @@ Would you like to run a complete analysis?"""
                 'days_since_last_modified': stats.get('days_since_last_modified')
             }
         
+        # Pass rules with lines that did not take effect (release 2.15.1)
+        for sid, stats in results.get('sid_stats', {}).items():
+            if stats.get('overridden_hits'):
+                serialized['sid_stats'][str(sid)]['logged_hits'] = stats.get('logged_hits', 0)
+                serialized['sid_stats'][str(sid)]['overridden_hits'] = stats['overridden_hits']
+
         # Serialize sets as lists
         serialized['unused_sids'] = list(results.get('unused_sids', []))
+        serialized['shadowed_sids'] = sorted(results.get('shadowed_sids', set()))
         serialized['unlogged_sids'] = list(results.get('unlogged_sids', set()))
         serialized['untracked_sids'] = list(results.get('untracked_sids', set()))
         serialized['file_sids'] = list(results.get('file_sids', []))
@@ -13788,8 +14097,15 @@ Would you like to run a complete analysis?"""
                 'days_since_last_modified': stats.get('days_since_last_modified')
             }
         
+        # Files saved before 2.15.1 have no logged_hits, overridden_hits or shadowed_sids
+        for sid_str, stats in stats_data.get('sid_stats', {}).items():
+            if stats.get('overridden_hits'):
+                results['sid_stats'][int(sid_str)]['logged_hits'] = stats.get('logged_hits', 0)
+                results['sid_stats'][int(sid_str)]['overridden_hits'] = stats['overridden_hits']
+
         # Deserialize sets from lists
         results['unused_sids'] = set(stats_data.get('unused_sids', []))
+        results['shadowed_sids'] = set(stats_data.get('shadowed_sids', []))
         results['unlogged_sids'] = set(stats_data.get('unlogged_sids', []))
         results['untracked_sids'] = set(stats_data.get('untracked_sids', []))
         results['file_sids'] = stats_data.get('file_sids', [])
@@ -15073,6 +15389,8 @@ Would you like to run a complete analysis?"""
                  font=("TkDefaultFont", 9, "bold")).pack(anchor=tk.W)
         ttk.Label(main_frame, text=rule.message, 
                  font=("TkDefaultFont", 9)).pack(anchor=tk.W, pady=(0, 10))
+        self._add_stats_test_mode_notice(main_frame, analysis_results, [rule.sid],
+                                         unused=not stats.get('hits', 0))
         
         ttk.Separator(main_frame, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=10)
         
@@ -15090,6 +15408,7 @@ Would you like to run a complete analysis?"""
             ("% of Traffic:", f"{stats.get('percent', 0.0):.2f}%"),
             ("Hits/Day Avg:", f"{stats.get('hits_per_day', 0.0):.1f}"),
         ]
+        self._insert_logged_hits(stat_items, stats, "Logged Hits:")
         
         if stats.get('last_hit_days') is not None:
             stat_items.append(("Last Hit:", f"{stats['last_hit_days']} days ago"))
@@ -15106,7 +15425,7 @@ Would you like to run a complete analysis?"""
         ttk.Separator(main_frame, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=10)
         
         # Category
-        category = stats.get('category', 'Unknown')
+        category = self._category_label(stats.get('category', 'Unknown'))
         ttk.Label(main_frame, text=f"Category: {category}",
                  font=("TkDefaultFont", 10, "bold")).pack(anchor=tk.W, pady=(0, 10))
         
@@ -15176,6 +15495,7 @@ Would you like to run a complete analysis?"""
                  font=("TkDefaultFont", 9, "bold")).pack(anchor=tk.W)
         ttk.Label(main_frame, text=rule.message, 
                  font=("TkDefaultFont", 9)).pack(anchor=tk.W, pady=(0, 10))
+        self._add_stats_test_mode_notice(main_frame, analysis_results, [rule.sid], unused=True)
         
         ttk.Separator(main_frame, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=10)
         
@@ -15193,6 +15513,7 @@ Would you like to run a complete analysis?"""
         days = rule_stat.get('days_in_production')
         
         stat_items = [("Total Hits:", "0")]
+        self._insert_logged_hits(stat_items, rule_stat, "Logged Hits:")
         if days is not None:
             stat_items.append(("Age of Rule:", f"{days} days"))
         
@@ -15223,6 +15544,13 @@ Would you like to run a complete analysis?"""
             interpretation = (
                 "ℹ️ Rule has not triggered yet.\n"
                 f"   Too new to judge (<{min_days} days old)."
+            )
+
+        if rule_stat.get('category') == 'shadowed':
+            category_text = "Category: Shadowed"
+            interpretation = (
+                "ℹ " + self._generate_sid_interpretation(
+                    rule_stat, 'Shadowed', analysis_results).replace("• ", "").replace("\n", ".\n   ") + "."
             )
         
         ttk.Label(main_frame, text=category_text,
@@ -16077,8 +16405,9 @@ Would you like to run a complete analysis?"""
         total_logged = analysis_results.get('total_logged_rules', total_rules)
         
         # Calculate components
-        effective_rules = total_logged - categories['unused'] - categories['low_freq']
-        used_rules = total_logged - categories['unused']
+        shadowed_count = categories.get('shadowed', 0)  # no effective hits, like unused
+        effective_rules = total_logged - categories['unused'] - shadowed_count - categories['low_freq']
+        used_rules = total_logged - categories['unused'] - shadowed_count
         
         effective_ratio = effective_rules / total_logged if total_logged > 0 else 0
         usage_ratio = used_rules / total_logged if total_logged > 0 else 0
@@ -17150,7 +17479,7 @@ Would you like to run a complete analysis?"""
         tree_container = ttk.Frame(content)
         tree_container.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
         
-        columns = ("SID", "Hits", "Hits/Day", "% Traffic", "Source", "Action", "Message")
+        columns = ("SID", "Hits", "Hits/Day", "% Traffic", "Source", "Action", "Message", "Status")
         ar_tree = ttk.Treeview(tree_container, columns=columns, show="headings", height=18)
         
         ar_tree.heading("SID", text="SID", command=lambda: self._sort_treeview(ar_tree, "SID", False))
@@ -17160,7 +17489,8 @@ Would you like to run a complete analysis?"""
         ar_tree.heading("Source", text="Source")
         ar_tree.heading("Action", text="Action")
         ar_tree.heading("Message", text="Message")
-        
+        ar_tree.heading("Status", text="Status")
+
         ar_tree.column("SID", width=80, stretch=False)
         ar_tree.column("Hits", width=80, stretch=False)
         ar_tree.column("Hits/Day", width=80, stretch=False)
@@ -17168,6 +17498,7 @@ Would you like to run a complete analysis?"""
         ar_tree.column("Source", width=250, stretch=False)
         ar_tree.column("Action", width=70, stretch=False)
         ar_tree.column("Message", width=350, stretch=False)
+        ar_tree.column("Status", width=80, stretch=False)
         
         # Scrollbars
         v_sb = ttk.Scrollbar(tree_container, orient=tk.VERTICAL, command=ar_tree.yview)
@@ -17516,7 +17847,8 @@ Would you like to run a complete analysis?"""
                 ar_tree.insert("", tk.END,
                               values=(rd['sid'], hits_display, hpd_display,
                                      pct_display, rd['source'],
-                                     rd['action'], msg_display),
+                                     rd['action'], msg_display,
+                                     "Shadowed" if sid_stats.get(rd['sid'], {}).get('category') == 'shadowed' else ""),
                               tags=(tag,))
                 visible_count += 1
             
@@ -17560,6 +17892,7 @@ Would you like to run a complete analysis?"""
                 with open(filename, 'w', encoding='utf-8') as f:
                     f.write("COMPLETE RULE HIT COUNT\n")
                     f.write("=" * 100 + "\n")
+                    f.write(self._test_mode_report_text(analysis_results, lead_blank=True))
                     f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
                     f.write(f"Analysis Period: {time_range_days} days\n")
                     if local_file_count > 0:
@@ -17610,6 +17943,7 @@ Would you like to run a complete analysis?"""
             with open(filename, 'w', encoding='utf-8') as f:
                 f.write("Category-Based Domain Analysis Report\n")
                 f.write("=" * 70 + "\n")
+                f.write(self._test_mode_report_text(analysis_results, lead_blank=True))
                 f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
                 f.write(f"Analysis Period: {analysis_results['time_range_days']} days\n")
                 f.write(f"Log Group: {analysis_results['log_group']}\n\n")

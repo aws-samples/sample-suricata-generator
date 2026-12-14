@@ -35,6 +35,15 @@ The CloudWatch Rule Usage Analyzer queries AWS CloudWatch Logs to provide per-ru
 - **Color Coding**: Light gray background for unknown status
 - Suggests enabling change tracking for future accuracy
 
+**4b. Unused Rules Tab - Shadowed**
+- Pass rules with the `alert` keyword that follow a `drop` or `reject` rule. They appear in the logs, but the action was decided by the earlier rule, so none of their hits took effect.
+- **Why they are listed apart**: Each of their log lines says "allowed" for the rule but "drop" for the packet. These lines are left out of every figure (hits, percentages, categories, health score, Summary, Tiers, Search and exports), so the rule has no hits and would otherwise look unused or active by mistake.
+- **Logged Hits column**: the number of log lines that were left out. In the Search tab and the statistics dialog a rule with only some lines left out shows "Logged hits: N (M took effect, K decided by an earlier rule)".
+- Same controls as the other sub-tabs (Select All, Delete Selected, Comment Out Selected, Export, double-click to jump to the rule). Rules are shown in light blue-grey.
+- **Which rules are affected**: only `pass` rules. Lines of `alert`, `drop` and `reject` rules, and of rules whose action is not known, are always counted. The rule's action comes from your rule file, additional local files or the managed rule group, not from the log.
+- **Counted like unused rules** in the health score and the Tiers tab (Unused tier, with a note), but kept out of the unused counts and of "remove unused rules" recommendations.
+- A deployment from **Export for testing (no blocking)** never blocks traffic, so this sub-tab is normally empty there.
+
 **5. Low-Frequency Rules Tab**
 
 ![low_frequency](../images/low_frequency.png)
@@ -175,6 +184,36 @@ The analyzer integrates with your existing change tracking to provide **confiden
 - Recommends manual review before removal
 - Still provides accurate hit counts and percentages
 
+## Test-Mode Deployments
+
+If you deployed a rule group exported with **Export for testing (no blocking)** (see [Test Mode in the Infrastructure Export reference](infrastructure_export.md#test-mode-no-blocking-works-with-all-export-formats)), open the same rules file and run the analysis as usual. Nothing needs to be switched on: test-mode log lines are recognized from their message (a `[TEST-...]` prefix or a `{tm:...}` tag at the end), per line. The analysis does not need to know when test mode was deployed.
+
+**What changes in a test-mode analysis:**
+- **Only test-mode activity counts for your file's rules.** Hits, last-hit times, percentages, categories and the health score come from test-mode lines only, even if the time range also covers a period when another version was deployed. The number of production hits left out is shown in the notice.
+- **Other rules are counted as before** (selected AWS managed rule groups, additional local files, untracked SIDs), except that a SID with test-mode lines counts only those lines.
+- **Actions come from your file.** A logged `[TEST-DROP]` line is an alert that did not block; the rule is shown with its own action, `drop`.
+- **Reply-direction copies are folded into their rule.** For an IP-only rule, test mode adds a copy that matches the reply direction. Its hits are added to the rule it belongs to, so the count matches what production would log. The copies never appear as rows or as untracked SIDs. Hits on a copy of a rule that is not in the open file are reported in the notice and not counted.
+- **Default drop emulation** log lines appear on the **Untracked** tab with their hits, hits per day, last hit and % of traffic, like a real default action's lines. The notice lists their SIDs. They do not start a test-mode analysis by themselves, because they can't be tied to one rule group.
+- **Rules production would never reach appear as unused**, as in production.
+- **The Categories tab** applies the same selection: category rules in your file count only their test-mode lines.
+- **Editor links work as usual.** Rows are keyed by your file's SIDs.
+
+**The test-mode notice** appears above the tabs, in the right-click **View CloudWatch Statistics** dialog, and at the top of every exported report (text and HTML). It says the rules did not block traffic and shows, where they apply:
+- the test-mode activity period;
+- the last test-mode export date (when change tracking is on and the file's history has one);
+- the number of excluded production hits;
+- the default drop emulation hits and SIDs, and that the emulation sees only the exported rule group;
+- a suggestion to choose a custom range when test mode covers only part of the time range, because hits per day use the whole range;
+- hits on copies of rules that are not in the open file, and hits from a newer test-mode export whose tag this version can't read (not counted).
+
+**Unchanged for everyone else.** Without test-mode lines the analysis runs the same query as before and shows the same results with no notice. When the first query finds possible test-mode lines for your rules, one more query reads them.
+
+**Limits:**
+- A drop logs once per connection in test mode, while production may log it again on later packets, so drop-rule hit counts can be lower than a production analysis shows.
+- A pass rule without the `alert` keyword doesn't log in production but does in test mode.
+- A rule whose own message starts with `[TEST-` looks like test mode even in production.
+- The analysis works in whole days, so a time range that includes a production period for the same rules leaves those hits out and reports how many.
+
 ## Key Features
 
 **Efficient CloudWatch Querying:**
@@ -262,7 +301,7 @@ This feature builds upon AWS Network Firewall's robust monitoring foundation by 
 - Track impact of rule changes
 
 **Pre-Deployment Validation:**
-- Export rule group IaC with Test Mode enabled (v1.26.0)
+- Export the rule group with **Export for testing (no blocking)** and deploy it (see [Test-Mode Deployments](#test-mode-deployments))
 - Deploy and run usage analysis
 - Identify false positives before enforcing
 - Export production version rule group IaC with confidence

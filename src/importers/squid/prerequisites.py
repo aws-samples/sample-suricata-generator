@@ -64,8 +64,10 @@ def default_actions() -> Prerequisite:
         "rules, because Squid only ever handled web traffic. It falls to "
         "these default actions.",
         "To monitor before enforcing, export the rules with the Generator's "
-        "test mode, which turns every rule into `alert` at export without "
-        "changing the rules in the editor.",
+        "test mode (\"Export for testing (no blocking)\"). It logs what each "
+        "rule would do without blocking traffic, and leaves the rules in the "
+        "editor unchanged. Its \"Emulate default drop\" option also reports "
+        "what the \"Application drop established\" default action would drop.",
     ])
 
 

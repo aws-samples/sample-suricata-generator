@@ -10,6 +10,8 @@ import urllib.error
 from src.core.suricata_rule import SuricataRule
 from src.analysis.rule_analyzer import RuleAnalyzer
 from src.managers.file_manager import FileManager
+from src.managers import test_mode_export
+from src.managers.test_mode_export import convert_for_test_mode
 from src.importers.domain_importer import DomainImporter
 from src.importers.stateful_rule_importer import StatefulRuleImporter
 from src.importers.palo_alto_importer import PaloAltoImporter
@@ -3014,14 +3016,18 @@ class SuricataRuleGenerator:
             dialog.wait_window()
         return result[0]
 
-    def _check_rules_before_export(self, test_mode, context, parent=None) -> bool:
+    def _check_rules_before_export(self, test_mode, context, parent=None,
+                                   default_drop=False) -> bool:
         """Validate the rules exactly as they will be exported/deployed (R14).
 
         Shared by Terraform export, CloudFormation export (``context="export"``)
         and direct deploy (``context="deploy"``, ``parent`` = AWS config
         dialog). Validates the output of ``_prepare_rules_for_export`` so test
-        mode (every action -> ``alert``) cannot produce
-        ``REJECT_UNSUPPORTED_PROTOCOL`` (R14.4). Duplicate SIDs are a hard
+        mode (drop/reject -> ``alert``) cannot produce
+        ``REJECT_UNSUPPORTED_PROTOCOL`` (R14.4). In test mode, findings are
+        mapped back to the open file's line numbers (Added_Rules shift the
+        exported rows), and a rule-length error caused only by the test-mode
+        additions gets a note. Duplicate SIDs are a hard
         block (R14.5); every other rule error goes to ONE aggregate
         acknowledge dialog (R14.2). Returns True to proceed, False to abort.
         The undefined-variable hard block is the caller's (it runs first,
@@ -3031,7 +3037,8 @@ class SuricataRuleGenerator:
         # else let messagebox use the default root.
         err_kw = {'parent': parent} if parent is not None else {}
         try:
-            export_rules = self.file_manager._prepare_rules_for_export(self.rules, test_mode)
+            export_rules = self.file_manager._prepare_rules_for_export(
+                self.rules, test_mode, default_drop)
             hard_error = self.file_manager.find_hard_save_error(
                 export_rules, self.variables, check_variables=False)
         except Exception as e:
@@ -3046,6 +3053,9 @@ class SuricataRuleGenerator:
 
         try:
             offenders = self.file_manager.collect_rule_group_errors(export_rules, self.variables)
+            if test_mode:
+                offenders = self.file_manager.map_test_mode_offenders(
+                    offenders, export_rules, self.rules, self.variables)
         except Exception as e:
             import logging
             logging.getLogger(__name__).error(
@@ -3640,7 +3650,17 @@ class SuricataRuleGenerator:
         
         export_format = export_options['format']  # 'terraform', 'cloudformation', or 'aws'
         test_mode = export_options['test_mode']  # True or False
+        default_drop = bool(test_mode and export_options.get('default_drop', False))
         run_analyzer = export_options.get('run_analyzer', False)  # True or False
+
+        # STEP 1.2: A test-mode conversion error (reserved flowbit name,
+        # tag-like message, no free SIDs) stops the export before any file
+        # write or AWS call.
+        if test_mode:
+            conversion = convert_for_test_mode(self.rules, default_drop=default_drop)
+            if conversion.error:
+                messagebox.showerror("Cannot Export in Test Mode", conversion.error)
+                return
         
         # STEP 1.5: Run analyzer if requested (before proceeding to export)
         if run_analyzer:
@@ -3728,14 +3748,15 @@ class SuricataRuleGenerator:
         # STEP 2: Handle AWS export format separately
         if export_format == 'aws':
             # Show AWS configuration dialog
-            self.show_aws_rule_group_config_dialog(test_mode)
+            self.show_aws_rule_group_config_dialog(test_mode, default_drop)
             return
         
         # STEP 2.5: Prompt for the rule group name to embed in the IaC template
         # (Terraform/CloudFormation). Mirrors the Direct Deploy name dialog
         # (filename-based suggestion + AWS-name validation) without the region
         # selector or Help button. Cancelling aborts the export.
-        rule_group_name = self.show_iac_rule_group_name_dialog(export_format, test_mode)
+        rule_group_name = self.show_iac_rule_group_name_dialog(
+            export_format, test_mode, default_drop)
         if not rule_group_name:
             return  # User cancelled
         
@@ -3753,7 +3774,8 @@ class SuricataRuleGenerator:
         # STEP 2.65: Duplicate-SID hard block, then ONE aggregate acknowledge
         # dialog for rule errors AWS would reject, validated on the rules as
         # exported (test-mode conversion applied) (R14.1, R14.2, R14.4, R14.5).
-        if not self._check_rules_before_export(test_mode, "export"):
+        if not self._check_rules_before_export(test_mode, "export",
+                                               default_drop=default_drop):
             return
         
         # STEP 2.7: Enforce the AWS 2 MB rules-string limit before writing the
@@ -3761,7 +3783,7 @@ class SuricataRuleGenerator:
         # Network Firewall RulesString limit, independent of the
         # CloudFormation template-size checks below).
         within_limit, size_bytes, max_bytes = self.file_manager.check_rules_string_size(
-            self.rules, test_mode
+            self.rules, test_mode, default_drop
         )
         if not within_limit:
             messagebox.showerror(
@@ -3821,12 +3843,12 @@ class SuricataRuleGenerator:
                 if export_format == "terraform":
                     content = self.file_manager.generate_terraform_template(
                         self.rules, self.variables, self.tags, test_mode=test_mode,
-                        rule_group_name=rule_group_name
+                        default_drop=default_drop, rule_group_name=rule_group_name
                     )
                 else:  # cloudformation
                     content = self.file_manager.generate_cloudformation_template(
                         self.rules, self.variables, self.tags, test_mode=test_mode,
-                        rule_group_name=rule_group_name
+                        default_drop=default_drop, rule_group_name=rule_group_name
                     )
             except ValueError as e:
                 messagebox.showerror("Reference-Type Exclusivity Violation", str(e))
@@ -3910,36 +3932,21 @@ class SuricataRuleGenerator:
                                           if not getattr(r, 'is_comment', False) 
                                           and not getattr(r, 'is_blank', False)])
                     }
+                    if test_mode:
+                        export_details['precedence_simulation'] = True
+                        export_details['default_drop_emulation'] = default_drop
                     action = 'test_export' if test_mode else 'production_export'
                     self.add_history_entry(action, export_details)
                 
                 # STEP 5: Show appropriate success message
                 if test_mode:
-                    format_display = export_format.title()
+                    format_display = "Terraform" if export_format == "terraform" else "CloudFormation"
+                    added = self._test_mode_counts(default_drop)[1]
                     messagebox.showinfo(
                         "Test Export Complete",
-                        f"Successfully exported {format_display} template for testing.\n\n"
-                        f"File: {os.path.basename(filename)}\n\n"
-                        f"✓ All rules converted to 'alert' action\n"
-                        f"✓ [TEST-ACTION] prefix added (preserves original action)\n"
-                        f"✓ Warning comments added to file\n"
-                        f"✓ Source file NOT modified\n\n"
-                        f"⚠️  BEFORE DEPLOYING:\n\n"
-                        f"REQUIRED: Verify your AWS Network Firewall POLICY:\n"
-                        f"• NO default drop action (critical!)\n"
-                        f"• Do NOT use 'Drop all' or 'Drop established'\n\n"
-                        f"How test mode works:\n"
-                        f"• All rules converted to 'alert' (logging only)\n"
-                        f"• With NO default drop, traffic is ALLOWED normally\n"
-                        f"• CloudWatch logs show intended actions\n"
-                        f"• Zero blocking occurs\n\n"
-                        f"OPTIONAL (Recommended for enhanced visibility):\n"
-                        f"• Add 'Alert all' to log unmatched traffic\n"
-                        f"• Helps identify gaps in rule coverage\n\n"
-                        f"If your policy has ANY default drop action, traffic will be\n"
-                        f"blocked regardless of these alert rules.\n\n"
-                        f"CloudWatch logs will show [TEST-DROP], [TEST-PASS], etc.\n"
-                        f"Export again without test mode for production deployment."
+                        test_mode_export.success_message(
+                            "Successfully exported %s template for testing." % format_display,
+                            os.path.basename(filename), added)
                     )
                 else:
                     messagebox.showinfo("Success", f"Successfully exported {export_format.title()} template to {filename}")
@@ -3957,12 +3964,13 @@ class SuricataRuleGenerator:
         """Show export options dialog with format, test mode, analyzer option, and prerequisite warning
         
         Returns:
-            dict: {'format': 'terraform'|'cloudformation'|'aws', 'test_mode': bool, 'run_analyzer': bool}
+            dict: {'format': 'terraform'|'cloudformation'|'aws', 'test_mode': bool,
+                   'default_drop': bool, 'run_analyzer': bool}
             or None if cancelled
         """
         dialog = tk.Toplevel(self.root)
         dialog.title("Export Options")
-        dialog.geometry("480x350")  # Initial size (will grow if test mode checked)
+        dialog.geometry("520x350")  # Initial size (resized to fit when test mode changes)
         dialog.transient(self.root)
         dialog.grab_set()
         dialog.resizable(True, True)
@@ -4010,25 +4018,45 @@ class SuricataRuleGenerator:
         test_mode_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             main_frame,
-            text="Export for testing (alert-only)",
+            text=test_mode_export.OPTION_LABEL,
             variable=test_mode_var
         ).pack(anchor=tk.W, padx=20)
         
         info_label = ttk.Label(
             main_frame,
-            text="Convert all rules to 'alert' action for safe production testing",
+            text=test_mode_export.OPTION_INFO,
             font=("TkDefaultFont", 8),
             foreground="#666666"
         )
         info_label.pack(anchor=tk.W, padx=40, pady=(2, 0))
         
+        # Default drop emulation (shown only while test mode is checked; a new
+        # variable each time the dialog opens, so it always starts unchecked)
+        default_drop_var = tk.BooleanVar(value=False)
+        default_drop_frame = ttk.Frame(main_frame)
+        ttk.Checkbutton(
+            default_drop_frame,
+            text=test_mode_export.DEFAULT_DROP_OPTION_LABEL.replace(
+                "Application drop ", "Application drop\n"),
+            variable=default_drop_var
+        ).pack(anchor=tk.W)
+        ttk.Label(
+            default_drop_frame,
+            text=test_mode_export.DEFAULT_DROP_OPTION_INFO,
+            font=("TkDefaultFont", 8),
+            foreground="#666666",
+            wraplength=380,
+            justify=tk.LEFT
+        ).pack(anchor=tk.W, padx=(20, 0), pady=(2, 0))
+        
         # Analyzer option
         run_analyzer_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
+        analyzer_check = ttk.Checkbutton(
             main_frame,
             text="Analyze rules before export",
             variable=run_analyzer_var
-        ).pack(anchor=tk.W, padx=20, pady=(5, 0))
+        )
+        analyzer_check.pack(anchor=tk.W, padx=20, pady=(5, 0))
         
         analyzer_info_label = ttk.Label(
             main_frame,
@@ -4039,7 +4067,7 @@ class SuricataRuleGenerator:
         analyzer_info_label.pack(anchor=tk.W, padx=40, pady=(2, 0))
         
         # Preview frame (shows when test mode checked)
-        preview_frame = ttk.LabelFrame(main_frame, text="Preview (First 3 Rules)")
+        preview_frame = ttk.LabelFrame(main_frame, text="Preview (first rules as exported)")
         preview_text = tk.Text(preview_frame, height=4, wrap=tk.NONE, 
                               font=("Consolas", 8), state=tk.DISABLED)
         preview_scroll = ttk.Scrollbar(preview_frame, orient=tk.HORIZONTAL, 
@@ -4048,39 +4076,18 @@ class SuricataRuleGenerator:
         preview_text.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=5, pady=5)
         preview_scroll.pack(side=tk.BOTTOM, fill=tk.X, padx=5, pady=(0, 5))
         
-        # Initially hide preview
-        preview_frame.pack_forget()
-        
         # Prerequisite disclaimer frame (shows only when test mode checked)
-        disclaimer_frame = ttk.LabelFrame(main_frame, text="⚠️  Test Mode Prerequisites")
-        
-        disclaimer_text = (
-            "REQUIRED: Your AWS Network Firewall POLICY must\n"
-            "have NO default drop action configured.\n\n"
-            "❌ Do NOT use any of these:\n"
-            "   • 'Drop all'\n"
-            "   • 'Drop established'\n"
-            "   • 'Application Layer drop established'\n\n"
-            "✅ OPTIONAL (Recommended for extra visibility):\n"
-            "   • 'Alert all' - logs unmatched traffic\n"
-            "   • 'Alert established' - logs unmatched established\n\n"
-            "How test mode works:\n"
-            "• All rules become 'alert' (logging only)\n"
-            "• With NO default drop, traffic is ALLOWED\n"
-            "• CloudWatch logs show intended actions\n"
-            "• Zero blocking occurs\n\n"
-            "Default alert actions are optional enhancements\n"
-            "that log traffic not matched by your rules."
-        )
+        disclaimer_frame = ttk.LabelFrame(main_frame, text="\u26a0\ufe0f  Test Mode Prerequisites")
         
         disclaimer_label = ttk.Label(
             disclaimer_frame,
-            text=disclaimer_text,
+            text=test_mode_export.prerequisites_panel_text(),
             font=("TkDefaultFont", 8),
             foreground="#D97706",  # Orange
-            justify=tk.LEFT
+            justify=tk.LEFT,
+            wraplength=420
         )
-        disclaimer_label.pack(padx=10, pady=10)
+        disclaimer_label.pack(anchor=tk.W, padx=10, pady=10)
         
         # Help link
         def open_aws_docs():
@@ -4103,74 +4110,54 @@ class SuricataRuleGenerator:
         help_link.pack(anchor=tk.W, padx=10, pady=(0, 10))
         help_link.bind("<Button-1>", lambda e: open_aws_docs())
         
-        # Initially hide disclaimer
-        disclaimer_frame.pack_forget()
+        def fit_dialog():
+            """Resize the dialog to its content (keeps its position)."""
+            try:
+                dialog.update_idletasks()
+                dialog.geometry("%dx%d" % (max(520, dialog.winfo_reqwidth()),
+                                           dialog.winfo_reqheight()))
+            except tk.TclError:
+                pass
         
-        # Show/hide preview and disclaimer based on checkbox
+        # Show/hide the test-mode widgets based on the checkbox
         def on_test_mode_change():
             if test_mode_var.get():
-                # Update preview with first 3 converted rules
                 update_preview()
-                
-                # Show preview and disclaimer
-                preview_frame.pack(fill=tk.X, pady=(10, 0))
-                disclaimer_frame.pack(fill=tk.X, pady=(10, 0))
-                # Increase dialog height to show all content including AWS documentation link
-                dialog.geometry("480x780")
+                default_drop_frame.pack(anchor=tk.W, padx=36, pady=(5, 0),
+                                        before=analyzer_check)
+                preview_frame.pack(fill=tk.X, pady=(10, 0), before=button_frame)
+                disclaimer_frame.pack(fill=tk.X, pady=(10, 0), before=button_frame)
             else:
-                # Hide preview and disclaimer
+                default_drop_frame.pack_forget()
                 preview_frame.pack_forget()
                 disclaimer_frame.pack_forget()
-                # Restore original dialog height
-                dialog.geometry("480x260")
+            fit_dialog()
         
         def update_preview():
-            """Update preview text with first 3 converted rules"""
-            from copy import deepcopy
-            
-            # Get first 3 actual rules (skip comments/blanks)
-            actual_rules = [r for r in self.rules 
-                           if not getattr(r, 'is_comment', False) 
-                           and not getattr(r, 'is_blank', False)]
-            preview_rules = actual_rules[:3]
-            
-            if not preview_rules:
-                preview_text.config(state=tk.NORMAL)
-                preview_text.delete(1.0, tk.END)
-                preview_text.insert(tk.END, "No rules to preview")
-                preview_text.config(state=tk.DISABLED)
-                return
-            
-            # Convert rules to test mode format
-            preview_lines = []
-            for rule in preview_rules:
-                rule_copy = deepcopy(rule)
-                original_action = rule_copy.action.upper()
-                prefix = f"[TEST-{original_action}]"
-                
-                # Show converted rule
-                rule_copy.action = 'alert'
-                message_preview = f"{prefix} {rule_copy.message[:40]}..." if len(rule_copy.message) > 40 else f"{prefix} {rule_copy.message}"
-                preview_lines.append(f"{rule_copy.action} {rule_copy.protocol} ... (msg:\"{message_preview}\")")
-            
-            if len(actual_rules) > 3:
-                preview_lines.append(f"... and {len(actual_rules) - 3} more rules")
-            
-            # Update preview text
+            """Show the first Test_Rules exactly as they will be exported."""
+            lines = test_mode_export.preview_lines(
+                convert_for_test_mode(self.rules, default_drop=default_drop_var.get()))
             preview_text.config(state=tk.NORMAL)
             preview_text.delete(1.0, tk.END)
-            preview_text.insert(tk.END, "\n".join(preview_lines))
+            preview_text.insert(tk.END, "\n".join(lines))
             preview_text.config(state=tk.DISABLED)
         
+        def on_default_drop_change():
+            if test_mode_var.get():
+                update_preview()
+        
         test_mode_var.trace_add('write', lambda *args: on_test_mode_change())
+        default_drop_var.trace_add('write', lambda *args: on_default_drop_change())
         
         # Buttons
         result = [None]
         
         def on_continue():
+            test_mode = test_mode_var.get()
             result[0] = {
                 'format': format_var.get(),
-                'test_mode': test_mode_var.get(),
+                'test_mode': test_mode,
+                'default_drop': bool(test_mode and default_drop_var.get()),
                 'run_analyzer': run_analyzer_var.get()
             }
             dialog.destroy()
@@ -4359,7 +4346,8 @@ class SuricataRuleGenerator:
         """
         return self.file_manager.find_undefined_variables(self.rules, self.variables)
     
-    def show_iac_rule_group_name_dialog(self, export_format: str, test_mode: bool) -> Optional[str]:
+    def show_iac_rule_group_name_dialog(self, export_format: str, test_mode: bool,
+                                        default_drop: bool = False) -> Optional[str]:
         """Prompt for the rule group name to embed in a Terraform/CloudFormation export.
 
         Mirrors the name section of the Direct Deploy dialog (filename-based
@@ -4374,6 +4362,7 @@ class SuricataRuleGenerator:
         Args:
             export_format: 'terraform' or 'cloudformation' (used in the title).
             test_mode: If True, seed the name with a '-test' suffix.
+            default_drop: Test mode with the default drop emulation (summary).
 
         Returns:
             The chosen AWS-compliant rule group name, or None if cancelled.
@@ -4460,16 +4449,8 @@ class SuricataRuleGenerator:
         summary_frame = ttk.LabelFrame(main_frame, text="Export Summary")
         summary_frame.pack(fill=tk.X, pady=(0, 5))
 
-        rule_count = len([r for r in self.rules
-                          if not getattr(r, 'is_comment', False)
-                          and not getattr(r, 'is_blank', False)])
-        capacity = rule_count + 100
-        mode_text = "Test Mode (alert-only)" if test_mode else "Production"
-        summary_text = (
-            f"\u2022 Rules to export: {rule_count}\n"
-            f"\u2022 Export mode: {mode_text}\n"
-            f"\u2022 Capacity required: {capacity}"
-        )
+        summary_text = "\n".join(
+            "\u2022 " + line for line in self._export_summary_lines(test_mode, default_drop))
         ttk.Label(summary_frame, text=summary_text, font=("TkDefaultFont", 9),
                   justify=tk.LEFT).pack(anchor=tk.W, padx=10, pady=10)
 
@@ -4512,11 +4493,12 @@ class SuricataRuleGenerator:
         dialog.wait_window()
         return result[0]
     
-    def show_aws_rule_group_config_dialog(self, test_mode: bool):
+    def show_aws_rule_group_config_dialog(self, test_mode: bool, default_drop: bool = False):
         """Show AWS configuration dialog with pre-validation
         
         Args:
             test_mode: True if test mode export, False for production
+            default_drop: Test mode with the default drop emulation
         """
         # Check for unsaved changes and prompt to save
         if self.modified:
@@ -4668,17 +4650,13 @@ class SuricataRuleGenerator:
         summary_frame = ttk.LabelFrame(main_frame, text="Deployment Summary")
         summary_frame.pack(fill=tk.X, pady=(0, 15))
         
-        # Calculate statistics
-        rule_count = len([r for r in self.rules 
-                         if not getattr(r, 'is_comment', False) 
-                         and not getattr(r, 'is_blank', False)])
-        capacity = rule_count + 100
-        
-        mode_text = "Test Mode (alert-only)" if test_mode else "Production"
+        # Calculate statistics (test mode: the converted rules, Added_Rules included)
+        summary_lines = self._export_summary_lines(test_mode, default_drop)
+        mode_text = test_mode_export.MODE_LABEL if test_mode else "Production"
         
         # Create summary with some values bolded for emphasis
         summary_label = tk.Text(summary_frame, wrap=tk.WORD, font=("TkDefaultFont", 9),
-                               height=4, width=50, relief=tk.FLAT,
+                               height=len(summary_lines) + 1, width=50, relief=tk.FLAT,
                                cursor="arrow", borderwidth=0, highlightthickness=0)
         summary_label.pack(anchor=tk.W, padx=10, pady=10)
         
@@ -4693,11 +4671,14 @@ class SuricataRuleGenerator:
             summary_label.config(state=tk.NORMAL)
             summary_label.delete(1.0, tk.END)
             
-            # Insert summary text with selective bolding
-            summary_label.insert(tk.END, f"• Rules to export: {rule_count}\n")
-            summary_label.insert(tk.END, "• Export mode: ")
-            summary_label.insert(tk.END, mode_text, "bold")
-            summary_label.insert(tk.END, f"\n• Capacity required: {capacity}\n")
+            # Insert summary text with selective bolding (the mode value)
+            for line in summary_lines:
+                if line == "Export mode: " + mode_text:
+                    summary_label.insert(tk.END, "• Export mode: ")
+                    summary_label.insert(tk.END, mode_text, "bold")
+                    summary_label.insert(tk.END, "\n")
+                else:
+                    summary_label.insert(tk.END, "• " + line + "\n")
             summary_label.insert(tk.END, "• Target region: ")
             summary_label.insert(tk.END, current_region, "bold")
             
@@ -4769,7 +4750,8 @@ class SuricataRuleGenerator:
             # Duplicate-SID hard block, then the aggregate acknowledge dialog
             # warning that the deploy is likely to fail (R14.1-R14.5). On
             # Cancel the config dialog stays open and no AWS call is made.
-            proceed = self._check_rules_before_export(test_mode, "deploy", parent=dialog)
+            proceed = self._check_rules_before_export(test_mode, "deploy", parent=dialog,
+                                                      default_drop=default_drop)
             if not proceed:
                 # The confirm/error dialog took the grab; give it back.
                 try:
@@ -4793,7 +4775,8 @@ class SuricataRuleGenerator:
                 rule_group_name, 
                 test_mode,
                 self,
-                selected_region
+                selected_region,
+                default_drop=default_drop
             )
         
         deploy_button.config(command=on_deploy)
@@ -4811,6 +4794,39 @@ class SuricataRuleGenerator:
         name_entry.select_range(0, tk.END)
 
     
+    def _test_mode_counts(self, default_drop=False):
+        """(Source_Rule count, Added_Rule count) for a test-mode export.
+
+        The added count is 0 when the conversion fails; the export path shows
+        that error separately.
+        """
+        rule_count = len([r for r in self.rules
+                          if not getattr(r, 'is_comment', False)
+                          and not getattr(r, 'is_blank', False)])
+        conversion = convert_for_test_mode(self.rules, default_drop=default_drop)
+        added = 0 if conversion.error else conversion.added_rule_count
+        return rule_count, added
+
+    def _export_summary_lines(self, test_mode, default_drop=False):
+        """Summary lines (without bullets) for the export/deploy dialogs.
+
+        Capacity counts the rule rows as exported (in test mode the converted
+        rules, Added_Rules included) plus the usual buffer.
+        """
+        if not test_mode:
+            rule_count = len([r for r in self.rules
+                              if not getattr(r, 'is_comment', False)
+                              and not getattr(r, 'is_blank', False)])
+            return [f"Rules to export: {rule_count}",
+                    "Export mode: Production",
+                    f"Capacity required: {rule_count + SuricataConstants.CAPACITY_BUFFER}"]
+        rule_count, added = self._test_mode_counts(default_drop)
+        rules_text = f"{rule_count} (+ {added} test mode)" if added else f"{rule_count}"
+        return [f"Rules to export: {rules_text}",
+                f"Export mode: {test_mode_export.MODE_LABEL}",
+                f"Default drop emulation: {'On' if default_drop else 'Off'}",
+                f"Capacity required: {rule_count + added + SuricataConstants.CAPACITY_BUFFER}"]
+
     def get_version_number(self) -> str:
         """Get current version number"""
         return get_main_version()

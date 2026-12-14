@@ -1,6 +1,6 @@
 {
-  "version": "1.4.3",
-  "last_updated": "2026-10-25",
+  "version": "1.4.4",
+  "last_updated": "2026-12-07",
   "description": "AWS Network Firewall Suricata Content Keywords",
   "note": "This file contains keywords verified to work with AWS Network Firewall. Users can add new keywords as AWS/Suricata adds features.",
   "keywords": [
@@ -1194,6 +1194,28 @@
       "example": "flow.age:>60",
       "notes": [
         "Packet-level keyword: cannot be combined with app-layer keywords (e.g. tls.sni, http.host, dns.query) in the same rule (verified against AWS Network Firewall)"
+      ]
+    },
+    {
+      "name": "flow.pkts",
+      "syntax": "flow.pkts:<direction>,[<operator>]<count>",
+      "keyword_level": "packet",
+      "values": [
+        "toserver",
+        "toclient",
+        "either"
+      ],
+      "description": "Match on the number of packets the flow has seen in one direction (toserver, toclient or either), compared with a count (e.g., flow.pkts:toserver,1 matches the first client-to-server packet).",
+      "category": "flow",
+      "example": "flow.pkts:toserver,1",
+      "examples": [
+        "flow:to_server; flow.pkts:toserver,1;",
+        "flow:to_client; flow.pkts:toclient,1;",
+        "flow.pkts:either,>100;"
+      ],
+      "notes": [
+        "Operators: < (less than), > (greater than), <=, >=, = or no operator for an exact count",
+        "Test-mode exports use flow.pkts:toserver,1 and flow.pkts:toclient,1 to limit a converted IP-only rule to the first packet in each direction (accepted by AWS Network Firewall)"
       ]
     },
     {

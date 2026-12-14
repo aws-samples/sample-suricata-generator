@@ -13,7 +13,7 @@ The tool generates AWS Network Firewall resources in three formats: **Terraform 
 **How to Use:**
 1. **File > Export** - Export Options dialog appears
 2. **Select "AWS Network Firewall (Direct Deploy)"**
-3. **Optional: Enable Test Mode** - Convert all actions to 'alert' for safe testing
+3. **Optional: Check "Export for testing (no blocking)"** - Deploy a copy that logs what each rule would do without blocking (see [Test Mode](#test-mode-no-blocking-works-with-all-export-formats))
 4. **Optional: Run Analyzer** - Pre-validate rules before deployment
 5. **Click Continue** - Configure deployment settings
 6. **AWS Configuration Dialog:**
@@ -41,7 +41,7 @@ The tool generates AWS Network Firewall resources in three formats: **Terraform 
 - User must confirm before overwriting
 
 **Pre-Deployment Options:**
-- **Test Mode:** Convert all actions to 'alert' (same as other exports)
+- **Test Mode:** Export for testing (no blocking), same as the other exports. Direct Deploy includes the same warning comments in the rule group
 - **Rule Validation:** Runs when you click Deploy (see [Pre-Export Rule Validation](#pre-export-rule-validation))
 - **Analyze Before Export:** Run rule analyzer first
   - Shows summary (critical/warnings/info counts)
@@ -75,60 +75,80 @@ The tool generates AWS Network Firewall resources in three formats: **Terraform 
 - IAM permissions: `CreateRuleGroup`, `UpdateRuleGroup`, `DescribeRuleGroup`
 - See **Help > AWS Setup** for the complete setup guide
 
-## Alert-Only Test Mode (Works with ALL export formats)
+## Test Mode (No Blocking) (Works with ALL export formats)
 
 ![Export](../images/export.png)
 
-> Test rules safely in production without risk of service disruption.
+> See what your rules would do in production, without blocking any traffic.
 
-Export rules with all actions converted to 'alert' for safe testing while preserving original action information in CloudWatch logs.
+**Export for testing (no blocking)** produces a copy of your rule group that logs what each rule would do instead of doing it. The copy follows production's rule order, so the log shows which rule would have decided each connection and what it would have done. Your source file is never modified. For an overview and the results window, see [Test Mode Deployment in the README](../README.md#test-mode-deployment-new-in-v1260-overhauled-in-v2150).
 
 **How to Use:**
 1. **File > Export** - Export Options dialog appears
 2. **Select Format** - Choose Terraform, CloudFormation, or AWS Direct Deploy
-3. **Check Test Mode** - "Export for testing (alert-only)"
-4. **Review Preview** - See first 3 converted rules with [TEST-ACTION] prefixes (Terraform/CloudFormation only)
-5. **Read Prerequisites** - Review AWS policy configuration requirements
-6. **Export/Deploy** - Save file or deploy directly to AWS
+3. **Check "Export for testing (no blocking)"**
+4. **Optional: Check "Emulate default drop: Application drop established (server-directed only)"** - see [Default Drop Emulation](#default-drop-emulation). It starts unchecked on every export.
+5. **Review Preview** - See the first rules exactly as they will be exported (Terraform/CloudFormation only)
+6. **Read Prerequisites** - The dialog states the firewall policy requirements and limits
+7. **Export/Deploy** - Save the file or deploy directly to AWS
+
+**What the Export Does:**
+- **Pass rules** stay passes and also log: `[TEST-PASS]`. A pass still stops the rules after it, as in production.
+- **Drop and reject rules** become alerts: `[TEST-DROP]`, `[TEST-REJECT]`. Once one matches, the later rules stay silent for that connection, because production would stop inspecting it.
+- **Alert rules** log as `[TEST-ALERT]`. A rule whose message already starts with `[TEST` is left unchanged.
+- **Rules production would never reach stay silent**, so they show as unused in a usage analysis, as they would in production.
+- **IP-only rules** log on the same packets that production inspects. A rule that matches only on addresses and ports can match traffic in either direction, so test mode adds a reply-direction copy of it.
+- **Rules added by test mode**: helper rules and the reply-direction copies get unused SIDs from the top of the SID range. A message that test mode adds ends in a tag: `{tm:reply-of 100045}` for the copy of SID 100045, `{tm:default-drop}` for the default drop emulation, `{tm:helper}` for helper rules (which never log). The export summary, capacity, the 2 MB size check and rule validation all include them, and validation errors still point to your file's line numbers.
+- **Cannot be exported in test mode**: a file that uses flowbit names starting with `tmsim_`, or a rule message ending in a `{tm:...}` tag. The export says which line to change. A rule that fits the length limit in production but not with the test-mode additions is reported with a note to shorten its message or options.
 
 **Action Preservation:**
 - **[TEST-PASS]** -> Would have allowed traffic
 - **[TEST-DROP]** -> Would have blocked traffic silently
 - **[TEST-REJECT]** -> Would have blocked with TCP reset
 - **[TEST-ALERT]** -> Was already alert (no change)
+- **[TEST-DEFAULT-DROP]** -> The default drop emulation would have dropped this traffic
 
-**How test mode interacts with your firewall policy:**
+**Firewall policy requirements:**
 
-In test mode, every rule exported from *this* rule group is converted to `alert`, so this rule group only logs — it never passes, drops, or rejects. What happens to traffic then depends on your firewall **policy's stateful default action** and any *other* rule groups attached to the same policy.
+The firewall **policy must have no default drop action** during a test run. A default drop would block traffic that the test only reports. Default alert actions are not needed (the export itself logs what they would). Only the exported rule group is simulated: other rule groups in the policy keep acting as they normally do.
 
-A default drop action does **not** disable your alert rules or turn off logging. An alert is a reliable per-rule *match* signal:
+### Default Drop Emulation
 
-- If a test-mode alert fires, the equivalent enforcing rule would also have matched the same traffic under the same policy.
-- If no alert fires because the traffic was dropped upstream (for example by a default drop that acts before your rule is reached), the equivalent enforcing rule would not have matched that traffic either.
+The policy's default drop action acts on traffic that no rule matched. Test mode can log that traffic as `[TEST-DEFAULT-DROP]`, so you can test a default-deny policy without enabling it. The option **Emulate default drop: Application drop established (server-directed only)** models that default action.
 
-The caveat is that test mode is a faithful per-rule *match* indicator rather than a perfect whole-flow simulation. In strict order a real `pass` rule stops Suricata from scanning the rest of a flow once it matches, but its alert-mode equivalent does not — so later packets that a real `pass` would have shielded remain subject to a default drop during a test-mode run. Because of this, and because a broad **Drop all** default can drop the very packets you want to observe (AWS also notes that any default drop can trigger earlier than intended for rules matching application-layer data that spans multiple packets), the cleanest observation of "what would have happened" is obtained with **no default drop** (or an alert-only default such as **Alert all** / **Alert established**) during testing.
+- Check it when your policy would use this default drop and the rule group has no drop rules of its own for unmatched traffic. Leave it unchecked if the policy uses no default drop.
+- The emulation sees only the exported rule group, so traffic that another rule group in the policy would allow is logged as well.
+- In Analyze Rule Usage its SIDs appear on the **Untracked** tab, like the log lines of a real default action.
 
-A default drop action is fully supported by AWS and does not break test mode — for strict order, AWS even recommends **Drop established** + **Alert established** for a default-deny posture. Use no default drop during a test-mode run only when you want the most faithful observation of normal traffic flow. For the current, complete list of strict-order default actions and their exact semantics, see the AWS documentation on [managing evaluation order for Suricata-compatible rules](https://docs.aws.amazon.com/network-firewall/latest/developerguide/suricata-rule-evaluation-order.html).
+**Known Limits** (also stated in the export):
+- Only the exported rule group is simulated.
+- A drop logs once per connection, while production may log it again on each later packet (for example TCP retries).
+- An IP-only, plain application-layer or protocol-detection pass, or a protocol-detection alert, can log once after an earlier drop.
+- A rule whose own message starts with `[TEST-` looks like test mode in a usage analysis even in production.
 
 **CloudWatch Log Analysis:**
 ```
-[TEST-PASS] Allow HTTPS to AWS services     <- Would have allowed
-[TEST-DROP] Block SSH from internet         <- Would have blocked
-[TEST-REJECT] Reject HTTP to direct IPs     <- Would have rejected
-[TEST-ALERT] Monitor DNS tunneling          <- No change (already alert)
+[TEST-PASS] Allow HTTPS to AWS services          <- Would have allowed
+[TEST-DROP] Block SSH from internet              <- Would have blocked
+[TEST-REJECT] Reject HTTP to direct IPs          <- Would have rejected
+[TEST-ALERT] Monitor DNS tunneling               <- No change (already alert)
+[TEST-DROP] Block range {tm:reply-of 100045}     <- Reply-direction copy of SID 100045
+[TEST-DEFAULT-DROP] TLS request not passed {tm:default-drop}   <- Default drop emulation
 ```
 
+**Reading the results:** Open the same rules file and choose **Tools > Analyze Rule Usage**. Test-mode log lines are recognized automatically: each rule shows its hits as logged in test mode, reply-direction copies are counted with their rule, and a notice states that the results come from a test-mode deployment. See [Test-Mode Deployments in the Rule Usage Analysis reference](cloudwatch_rule_usage_analysis.md#test-mode-deployments).
+
 **Benefits:**
-- **Zero Risk**: Source file never modified
+- **Zero Risk**: Source file never modified, and no traffic is blocked
+- **Production Order**: The log shows what production would decide, rule by rule
 - **Fast Iteration**: No manual rule editing needed
 - **Clear Visibility**: See intended actions in CloudWatch
 - **Confidence**: Validate before enforcing
-- **Compliance**: Document testing phase
 
 **Workflow:**
 1. Export with test mode -> Deploy to AWS
-2. Monitor CloudWatch logs for [TEST-DROP], [TEST-PASS], etc.
-3. Identify false positives from log analysis
+2. Generate normal traffic and monitor CloudWatch logs for `[TEST-DROP]`, `[TEST-PASS]`, etc., or run **Tools > Analyze Rule Usage**
+3. Identify false positives from the log analysis
 4. Export without test mode -> Deploy production rules
 
 ## Pre-Export Rule Validation
@@ -141,7 +161,7 @@ Terraform export, CloudFormation export, and Direct Deploy check the rules exact
 
 Cancel writes no file and makes no AWS call. For Direct Deploy, the configuration dialog stays open so you can fix the rules and try again.
 
-In test mode, `reject` on an unsupported protocol isn't flagged, because every action becomes `alert`. Rule length is measured on the exported rule, including the `[TEST-ACTION]` message prefix.
+In test mode, `reject` on an unsupported protocol isn't flagged, because drop and reject rules become alerts. The check runs on the exported rules, including the rules test mode adds, and errors point to your file's line numbers. Rule length is measured on the exported rule, including the `[TEST-ACTION]` message prefix.
 
 For the full list of checks, see [Rule Validation in the README](../README.md#rule-validation-new-in-v2120).
 

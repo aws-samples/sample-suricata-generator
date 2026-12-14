@@ -21,6 +21,9 @@ from typing import Dict, List, Optional, Tuple, Set
 from datetime import datetime, timedelta
 import time
 
+from src.analysis.test_mode_usage import apply_test_mode, has_candidate_line
+from src.analysis.effective_hits import collect_pass_sids, apply_effective_hits
+
 # Optional boto3 import with graceful degradation
 HAS_BOTO3 = False
 try:
@@ -42,11 +45,68 @@ class RuleUsageAnalyzer:
     
     # CloudWatch Logs Insights query to aggregate rule hits
     # AWS Network Firewall stores signature_id in event.alert.signature_id
-    CLOUDWATCH_QUERY = """fields event.alert.signature_id as sid
-| stats count() as hits, 
-        max(@timestamp) as last_hit
+    # The query also counts, per SID, the lines whose message looks like a
+    # test-mode line. The extra columns change no existing column, row, sort or
+    # limit, and _parse_cloudwatch_results() ignores them. The counts only decide
+    # whether the test-line query below has to run (same single scan).
+    # blocked_hits / last_unblocked_hit: how many of a rule's lines carry a drop or
+    # reject verdict, and the time of its latest line that does not (epoch
+    # milliseconds, 0 when every line is blocked). They are used only for pass
+    # rules, whose lines are noise when an earlier rule decided the traffic.
+    CLOUDWATCH_QUERY = """fields event.alert.signature_id as sid,
+       strcontains(event.alert.signature, "[TEST-") as tm_prefix,
+       strcontains(event.alert.signature, "{tm:") as tm_tag,
+       (event.verdict.action = "drop" or event.verdict.action = "reject") as blocked
+| stats count() as hits,
+        max(@timestamp) as last_hit,
+        sum(tm_prefix) as tm_prefix_hits,
+        sum(tm_tag) as tm_tag_hits,
+        sum(blocked) as blocked_hits,
+        max(if(blocked, 0, @timestamp)) as last_unblocked_hit
         by sid
 | filter hits > 0
+| sort hits desc
+| limit 10000"""
+
+    # Paginated batch of the main query (hit-count threshold strategy).
+    # __THRESHOLD__ is replaced by the minimum hit count of the previous batch.
+    HIT_BATCH_QUERY = """fields event.alert.signature_id as sid,
+       strcontains(event.alert.signature, "[TEST-") as tm_prefix,
+       strcontains(event.alert.signature, "{tm:") as tm_tag,
+       (event.verdict.action = "drop" or event.verdict.action = "reject") as blocked
+| stats count() as hits,
+        max(@timestamp) as last_hit,
+        sum(tm_prefix) as tm_prefix_hits,
+        sum(tm_tag) as tm_tag_hits,
+        sum(blocked) as blocked_hits,
+        max(if(blocked, 0, @timestamp)) as last_unblocked_hit
+        by sid
+| filter hits > 0 and hits <= __THRESHOLD__
+| sort hits desc
+| limit 10000"""
+
+    # Test-line query: runs only when the main query found a candidate
+    # test-mode line. One row per SID that has Test_Mode_Lines (a message that
+    # starts with [TEST- or ends with a Message_Tag).
+    CLOUDWATCH_TEST_LINE_QUERY = r"""fields event.alert.signature_id as sid, event.alert.signature as msg
+| filter msg like /^\[TEST-/ or msg like /\{tm:[a-z0-9-]+( [0-9]+)?\}$/
+| stats count() as hits,
+        min(@timestamp) as first_hit,
+        max(@timestamp) as last_hit,
+        latest(msg) as last_msg
+        by sid
+| filter hits > 0
+| sort hits desc
+| limit 10000"""
+
+    TEST_LINE_BATCH_QUERY = r"""fields event.alert.signature_id as sid, event.alert.signature as msg
+| filter msg like /^\[TEST-/ or msg like /\{tm:[a-z0-9-]+( [0-9]+)?\}$/
+| stats count() as hits,
+        min(@timestamp) as first_hit,
+        max(@timestamp) as last_hit,
+        latest(msg) as last_msg
+        by sid
+| filter hits > 0 and hits <= __THRESHOLD__
 | sort hits desc
 | limit 10000"""
     
@@ -315,6 +375,8 @@ class RuleUsageAnalyzer:
             
             # Parse initial results
             initial_stats = self._parse_cloudwatch_results(result)
+            detection_counts = self._parse_detection_counts(result)
+            blocked_counts = self._parse_blocked_counts(result)
             
             # Detect unlogged rules (rules that don't write to CloudWatch)
             unlogged_sids = set()
@@ -429,7 +491,12 @@ class RuleUsageAnalyzer:
                     # Run paginated analysis
                     sid_stats = self._run_paginated_analysis_hit_count(
                         initial_stats, log_group_name, start_time, end_time,
-                        combined_logged_sids, progress_callback, cancel_flag, client
+                        combined_logged_sids, progress_callback, cancel_flag, client,
+                        batch_hook=lambda batch: (
+                            self._merge_detection_counts(
+                                detection_counts, self._parse_detection_counts(batch)),
+                            self._merge_blocked_counts(
+                                blocked_counts, self._parse_blocked_counts(batch)))
                     )
                     if sid_stats is None:
                         return None  # User cancelled during pagination
@@ -440,6 +507,37 @@ class RuleUsageAnalyzer:
             else:
                 # No pagination needed
                 sid_stats = initial_stats
+            
+            # Test-mode awareness. Only when the main query flagged a possible
+            # test-mode line (in the open file, or in no known source) does one
+            # more query read the exact Test_Mode_Lines. In a Standard_Analysis
+            # nothing changes: sid_stats stays as the main query returned it.
+            test_mode = None
+            test_rows = {}
+            if has_candidate_line(detection_counts, file_sids, all_known_sids):
+                test_rows = self._query_test_lines(
+                    client, log_group_name, start_time, end_time, combined_logged_sids,
+                    progress_callback, cancel_flag, paginate=(choice != 'partial')
+                )
+                if test_rows is None:
+                    return None  # User cancelled
+                sid_stats, test_mode = apply_test_mode(
+                    sid_stats, test_rows, file_sids, now=datetime.now()
+                )
+                if test_mode is not None:
+                    test_mode['range_start'] = start_time
+                    test_mode['range_end'] = end_time
+            
+            # Effective hits: lines of a pass rule whose verdict says another rule
+            # dropped or rejected the traffic are noise. Remove them before anything
+            # is derived from the hits. A shadowed pass rule (no line took effect)
+            # stays in sid_stats with 0 hits, so it is not counted as unused.
+            pass_sids = collect_pass_sids(rules, local_file_rules, managed_rule_metadata)
+            sid_stats, shadowed_map = apply_effective_hits(
+                sid_stats, blocked_counts, pass_sids,
+                skip_sids=(file_sids if test_mode is not None else ()),
+                now=datetime.now()
+            )
             
             # Calculate unused rules (set difference) - only for logged rules
             # Include both current file and local file logged SIDs
@@ -487,6 +585,10 @@ class RuleUsageAnalyzer:
                 stats['days_in_production'] = None
                 stats['last_modified'] = None
             
+            # Shadowed pass rules: matched, but every line was decided by an earlier rule
+            for sid in shadowed_map:
+                sid_stats[sid]['category'] = 'shadowed'
+            
             # Add entries for unused rules with 0 hits
             for sid in unused_sids:
                 sid_stats[sid] = {
@@ -505,8 +607,10 @@ class RuleUsageAnalyzer:
             # (Unused, Low-Freq, Effectiveness, Tiers) show custom rules only
             # Local file SIDs ARE included (they are "Your Rules")
             non_custom_sids = untracked_sids | all_managed_sids
+            shadowed_sids = {sid for sid in shadowed_map if sid not in non_custom_sids}
             categories = {
                 'unused': len(unused_sids),
+                'shadowed': len(shadowed_sids),
                 'low_freq': len([sid for sid, s in sid_stats.items() if s.get('category') == 'low_freq' and sid not in non_custom_sids]),
                 'medium': len([sid for sid, s in sid_stats.items() if s.get('category') == 'medium' and sid not in non_custom_sids]),
                 'high': len([sid for sid, s in sid_stats.items() if s.get('category') == 'high' and sid not in non_custom_sids]),
@@ -529,7 +633,7 @@ class RuleUsageAnalyzer:
             
             health_score = self._calculate_health_score(
                 len(combined_logged_sids),  # Only count logged rules (current + local)
-                len(unused_sids),
+                len(unused_sids) + len(shadowed_sids),  # shadowed rules have no effective hits
                 categories['low_freq'],
                 broad_rule_count,  # Count broad rules
                 total_unlogged,  # Visibility penalty for unlogged rules from ALL sources
@@ -545,7 +649,10 @@ class RuleUsageAnalyzer:
             category_data = self.query_category_data(
                 client, log_group_name, start_time, end_time,
                 progress_callback, cancel_flag, rules,
-                local_file_rules_text=local_file_rules_text if local_file_sids else None
+                local_file_rules_text=local_file_rules_text if local_file_sids else None,
+                test_mode_scope=({'open_file_sids': file_sids,
+                                  'test_line_sids': set(test_rows)}
+                                 if test_mode is not None else None)
             )
             
             # Store and return results in format expected by UI
@@ -559,6 +666,7 @@ class RuleUsageAnalyzer:
                 'records_analyzed': result['statistics'].get('recordsMatched', 0),
                 'sid_stats': sid_stats,
                 'unused_sids': unused_sids,
+                'shadowed_sids': shadowed_sids,  # pass rules whose every line was decided by an earlier rule
                 'unlogged_sids': unlogged_sids,  # Track unlogged rules (current file only)
                 'untracked_sids': untracked_sids,  # Track untracked rules (in CloudWatch but not in any known source)
                 'file_sids': list(file_sids),  # BUG FIX #3: Add file_sids for right-click menu
@@ -584,6 +692,8 @@ class RuleUsageAnalyzer:
                 'local_file_rules_text': local_file_rules_text,
                 'duplicate_count': duplicate_count,
             }
+            if test_mode is not None:
+                self.last_analysis_results['test_mode'] = test_mode
             
             return self.last_analysis_results
             
@@ -639,7 +749,10 @@ class RuleUsageAnalyzer:
         logged_file_sids: Set[int],
         progress_callback,
         cancel_flag,
-        client
+        client,
+        query_template: Optional[str] = None,
+        parser=None,
+        batch_hook=None
     ) -> Optional[Dict]:
         """Run paginated analysis using hit-count threshold strategy
         
@@ -656,10 +769,17 @@ class RuleUsageAnalyzer:
             progress_callback: Progress update callback
             cancel_flag: Cancellation flag
             client: boto3 CloudWatch Logs client
+            query_template: Query text with a __THRESHOLD__ placeholder
+                (default: HIT_BATCH_QUERY, the main query's batch)
+            parser: Function turning a query result into {sid: {'hits': ...}}
+                (default: _parse_cloudwatch_results)
+            batch_hook: Optional function called with each batch's raw result
             
         Returns:
             Complete sid_stats dict with all results, or None if cancelled
         """
+        query_template = query_template or self.HIT_BATCH_QUERY
+        parser = parser or self._parse_cloudwatch_results
         all_sid_stats = initial_stats.copy()
         retrieved_sids = set(initial_stats.keys())
         
@@ -687,13 +807,7 @@ class RuleUsageAnalyzer:
                 return None
             
             # Build query with hit count threshold
-            query = f"""fields event.alert.signature_id as sid
-| stats count() as hits, 
-        max(@timestamp) as last_hit
-        by sid
-| filter hits > 0 and hits <= {max_hits_threshold}
-| sort hits desc
-| limit 10000"""
+            query = query_template.replace('__THRESHOLD__', str(max_hits_threshold))
             
             # Execute query
             try:
@@ -735,7 +849,9 @@ class RuleUsageAnalyzer:
                 return all_sid_stats
             
             # Parse batch results
-            batch_stats = self._parse_cloudwatch_results(result)
+            batch_stats = parser(result)
+            if batch_hook:
+                batch_hook(result)
             
             if len(batch_stats) == 0:
                 # No more results - done!
@@ -836,6 +952,188 @@ class RuleUsageAnalyzer:
                 }
         
         return sid_stats
+    
+    @staticmethod
+    def _parse_timestamp(value):
+        """Parse a CloudWatch timestamp, or None when it is not valid."""
+        try:
+            return datetime.fromisoformat(value.replace(' ', 'T'))
+        except (ValueError, TypeError, AttributeError):
+            return None
+    
+    def _parse_detection_counts(self, result: Dict) -> Dict[int, int]:
+        """Read the test-mode detection columns of a main-query result.
+        
+        Returns {sid: number of lines whose message contains "[TEST-" plus the
+        number containing "{tm:"} for the SIDs where that is above zero. A
+        result without those columns gives an empty dict.
+        """
+        counts = {}
+        for row in result.get('results', []):
+            sid = None
+            total = 0
+            for field in row:
+                name = field.get('field', '')
+                value = field.get('value', '')
+                if name == 'sid':
+                    try:
+                        sid = int(value)
+                    except (ValueError, TypeError):
+                        sid = None
+                elif name in ('tm_prefix_hits', 'tm_tag_hits'):
+                    try:
+                        total += int(float(value))
+                    except (ValueError, TypeError):
+                        pass
+            if sid is not None and total > 0:
+                counts[sid] = total
+        return counts
+    
+    @staticmethod
+    def _merge_detection_counts(target: Dict[int, int], batch: Dict[int, int]) -> None:
+        """Add a batch's detection counts to ``target`` (a SID repeated at a batch
+        boundary keeps its first value, like the hit rows)."""
+        for sid, count in batch.items():
+            target.setdefault(sid, count)
+    
+    def _parse_blocked_counts(self, result: Dict) -> Dict[int, Dict]:
+        """Read the blocked-line columns of a main-query result.
+        
+        Returns {sid: {'blocked_hits': n, 'last_unblocked': datetime or None}} for
+        the SIDs with at least one line whose verdict is drop or reject.
+        ``last_unblocked_hit`` arrives as epoch milliseconds (0 = no unblocked
+        line) and is converted to a naive UTC datetime, like ``last_hit``. A result
+        without those columns gives an empty dict.
+        """
+        counts = {}
+        for row in result.get('results', []):
+            sid = None
+            blocked = 0
+            last_ms = 0
+            for field in row:
+                name = field.get('field', '')
+                value = field.get('value', '')
+                if name == 'sid':
+                    try:
+                        sid = int(value)
+                    except (ValueError, TypeError):
+                        sid = None
+                elif name == 'blocked_hits':
+                    try:
+                        blocked = int(float(value))
+                    except (ValueError, TypeError):
+                        blocked = 0
+                elif name == 'last_unblocked_hit':
+                    try:
+                        last_ms = int(float(value))
+                    except (ValueError, TypeError):
+                        last_ms = 0
+            if sid is not None and blocked > 0:
+                last_unblocked = None
+                if last_ms > 0:
+                    try:
+                        last_unblocked = datetime(1970, 1, 1) + timedelta(milliseconds=last_ms)
+                    except OverflowError:
+                        last_unblocked = None
+                counts[sid] = {'blocked_hits': blocked, 'last_unblocked': last_unblocked}
+        return counts
+    
+    @staticmethod
+    def _merge_blocked_counts(target: Dict[int, Dict], batch: Dict[int, Dict]) -> None:
+        """Add a batch's blocked counts to ``target`` (a SID repeated at a batch
+        boundary keeps its first value, like the hit rows)."""
+        for sid, info in batch.items():
+            target.setdefault(sid, info)
+    
+    def _parse_test_line_results(self, result: Dict) -> Dict:
+        """Parse a test-line query result: {sid: {'hits', 'first_hit', 'last_hit',
+        'last_msg'}} for the SIDs that have Test_Mode_Lines."""
+        rows = {}
+        for row in result.get('results', []):
+            sid = None
+            hits = None
+            first_hit = None
+            last_hit = None
+            last_msg = ''
+            for field in row:
+                name = field.get('field', '')
+                value = field.get('value', '')
+                if name == 'sid':
+                    try:
+                        sid = int(value)
+                    except (ValueError, TypeError):
+                        sid = None
+                elif name == 'hits':
+                    try:
+                        hits = int(value)
+                    except (ValueError, TypeError):
+                        hits = None
+                elif name == 'first_hit':
+                    first_hit = self._parse_timestamp(value)
+                elif name == 'last_hit':
+                    last_hit = self._parse_timestamp(value)
+                elif name == 'last_msg':
+                    last_msg = value
+            if sid is not None and hits is not None:
+                rows[sid] = {'hits': hits, 'first_hit': first_hit,
+                             'last_hit': last_hit, 'last_msg': last_msg}
+        return rows
+    
+    def _execute_query(self, client, log_group_name, start_time, end_time,
+                       query, cancel_flag, label):
+        """Run one Logs Insights query and wait for it (90 second timeout).
+        
+        Returns the completed result, or None when the user cancelled.
+        """
+        response = client.start_query(
+            logGroupName=log_group_name,
+            startTime=int(start_time.timestamp()),
+            endTime=int(end_time.timestamp()),
+            queryString=query,
+            limit=10000
+        )
+        query_id = response['queryId']
+        poll_start = datetime.now()
+        while True:
+            if (datetime.now() - poll_start).total_seconds() > 90:
+                raise TimeoutError(f"{label} timed out after 90 seconds")
+            if cancel_flag and cancel_flag[0]:
+                return None
+            result = client.get_query_results(queryId=query_id)
+            status = result['status']
+            if status == 'Complete':
+                return result
+            if status == 'Failed':
+                raise RuntimeError(f"{label} failed")
+            if status == 'Cancelled':
+                return None
+            time.sleep(1)
+    
+    def _query_test_lines(self, client, log_group_name, start_time, end_time,
+                          logged_sids, progress_callback, cancel_flag,
+                          paginate: bool = True) -> Optional[Dict]:
+        """Read the Test_Mode_Lines per SID (runs only when the main query found
+        a candidate line). Paginates when the result reaches the 10,000-row limit,
+        unless ``paginate`` is False (the user chose partial results).
+        
+        Returns {sid: {'hits', 'first_hit', 'last_hit', 'last_msg'}}, or None when
+        cancelled.
+        """
+        if progress_callback:
+            progress_callback(0, 100, "Reading test-mode log lines...")
+        result = self._execute_query(
+            client, log_group_name, start_time, end_time,
+            self.CLOUDWATCH_TEST_LINE_QUERY, cancel_flag, "Test-line query")
+        if result is None:
+            return None
+        rows = self._parse_test_line_results(result)
+        if paginate and len(result.get('results', [])) >= 10000:
+            rows = self._run_paginated_analysis_hit_count(
+                rows, log_group_name, start_time, end_time, logged_sids,
+                progress_callback, cancel_flag, client,
+                query_template=self.TEST_LINE_BATCH_QUERY,
+                parser=self._parse_test_line_results)
+        return rows
     
     def _extract_file_sids(self, rules: List) -> Set[int]:
         """Extract all SIDs from current rule file
@@ -1119,7 +1417,7 @@ class RuleUsageAnalyzer:
     
     def query_category_data(self, client, log_group_name, start_time, end_time,
                             progress_callback, cancel_flag, rules,
-                            local_file_rules_text=None):
+                            local_file_rules_text=None, test_mode_scope=None):
         """Query CloudWatch for category and hostname data from alerts.
         
         This runs a separate query to retrieve per-alert category/hostname data
@@ -1146,6 +1444,10 @@ class RuleUsageAnalyzer:
             local_file_rules_text: Optional dict mapping SID (int) → rule text string
                 for additional local file rules. Used to include local file category
                 rules in the aggregation.
+            test_mode_scope: Only in a Test_Mode_Analysis: {'open_file_sids': set,
+                'test_line_sids': set}. Category rules in the open file, and local
+                file category rules that have Test_Mode_Lines, then count only their
+                Test_Mode_Lines. None (a Standard_Analysis) leaves the query as is.
         
         Returns:
             Dict mapping category → domain aggregation data,
@@ -1173,6 +1475,20 @@ class RuleUsageAnalyzer:
             
             # Build the query with SID filter and aggregation
             sid_list = ', '.join(str(sid) for sid in sorted(category_rule_sids))
+            # In a Test_Mode_Analysis the rules that were exported in test mode
+            # count only their Test_Mode_Lines (an extra clause after the SID filter).
+            test_scope_clause = ""
+            if test_mode_scope:
+                scoped = sorted(
+                    sid for sid in category_rule_sids
+                    if sid in test_mode_scope.get('open_file_sids', ())
+                    or sid in test_mode_scope.get('test_line_sids', ()))
+                if scoped:
+                    scoped_list = ', '.join(str(sid) for sid in scoped)
+                    test_scope_clause = (
+                        f"| filter event.alert.signature_id not in [{scoped_list}]\n"
+                        f"         or event.alert.signature like /^\\[TEST-/\n"
+                    )
             query_string = (
                 f"fields event.alert.signature_id as sid,\n"
                 f"       event.aws_category as categories,\n"
@@ -1181,6 +1497,7 @@ class RuleUsageAnalyzer:
                 f"| filter event.event_type = \"alert\"\n"
                 f"| filter isPresent(event.aws_category)\n"
                 f"| filter event.alert.signature_id in [{sid_list}]\n"
+                f"{test_scope_clause}"
                 f"| stats count() as hits by sid, categories, http_host, tls_sni\n"
                 f"| limit 10000"
             )

@@ -26,10 +26,12 @@ A Squid ACL type maps to a Suricata **match keyword**, not to an action.
 | `deny` | `reject` (default) or `drop` ("Squid deny becomes", `--deny`) | NFW accepts `reject` only on tcp, http, tls, smb, dcerpc, ssh and smtp; elsewhere (for example `ftp` from `proto FTP`) the rule uses `drop` and a note says so. |
 | `deny all` (last line) | no rule | A `NO RULE NEEDED` comment row; set the firewall policy's default action instead (section 10). |
 
-There is no monitoring (alert-only) conversion. To monitor before enforcing,
-export with the Generator's **test mode**, which turns every rule into `alert`
-at export without changing the rules in the editor (test mode needs a policy
-with no default drop action while you test).
+There is no monitoring conversion. To monitor before enforcing, export with
+the Generator's **test mode** ("Export for testing (no blocking)"). It logs what
+each rule would do without blocking traffic, and leaves the rules in the editor
+unchanged. Its "Emulate default drop" option also reports what the
+"Application drop established" default action would drop. Test mode needs a
+policy with no default drop action while you test.
 
 ### Deployment: always the explicit proxy
 

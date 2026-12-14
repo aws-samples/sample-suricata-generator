@@ -23,9 +23,16 @@ from src.core.suricata_rule import SuricataRule
 from src.core.constants import SuricataConstants, SecurityConstants, ValidationMessages, classify_reference_arn
 from src.core.security_validator import validate_file_operation, security_validator
 from src.core.version import get_main_version
-from src.analysis.rule_validator import RuleValidator, load_keywords_data, header_variable_names
+from src.analysis.rule_validator import (
+    RuleValidator, load_keywords_data, header_variable_names, measure_rule_bytes,
+    RULE_MAX_BYTES,
+)
 from src.analysis.rule_validation_messages import render_terse
 from src.managers import rule_file_io
+from src.managers.test_mode_export import (
+    convert_for_test_mode, warning_comment_block, template_description,
+    TEMPLATE_DESCRIPTION_PREFIX, RULE_LENGTH_NOTE, MESSAGE_TAG_RE,
+)
 
 
 class FileManager:
@@ -136,6 +143,45 @@ class FileManager:
         # Stable sort keeps per-rule finding order within a line.
         offenders.sort(key=lambda item: item[0])
         return offenders
+
+    def map_test_mode_offenders(self, offenders: list, export_rules: List,
+                                source_rules: List, variables: dict) -> list:
+        """Map rule errors found in test-mode output back to the open file.
+
+        Pure (no dialogs). ``offenders`` come from collect_rule_group_errors on
+        ``export_rules`` (the test-mode rows). Each row's ``tm_source_line``
+        gives the file line it came from; rows without it keep their own line.
+        A finding on a row that test mode added gets line 0 and says so. A
+        Reply_Copy's finding that repeats its client copy's is listed once.
+        A RULE_TOO_LONG finding whose Source_Rule is within the limit gets
+        the test-mode note (the additions made it too long).
+        """
+        mapped = []
+        seen_codes = set()
+        for line, code, message in offenders:
+            row = export_rules[line - 1] if 0 < line <= len(export_rules) else None
+            source_line = getattr(row, 'tm_source_line', line) if row is not None else line
+            is_reply_copy = row is not None and bool(MESSAGE_TAG_RE.search(
+                getattr(row, 'message', '') or '')) and source_line is not None
+            if source_line is None:
+                source_line = 0
+                message = "Rule added by test mode: " + message
+            elif code == "RULE_TOO_LONG" and 0 < source_line <= len(source_rules):
+                source = source_rules[source_line - 1]
+                if measure_rule_bytes(source, variables) <= RULE_MAX_BYTES:
+                    message = message.rstrip()
+                    if not message.endswith('.'):
+                        message += '.'
+                    message = message + " " + RULE_LENGTH_NOTE
+            # A Reply_Copy repeats its client copy's findings; list them once.
+            if is_reply_copy and (source_line, code) in seen_codes:
+                continue
+            seen_codes.add((source_line, code))
+            if (source_line, code, message) in mapped:
+                continue
+            mapped.append((source_line, code, message))
+        mapped.sort(key=lambda item: item[0])
+        return mapped
 
     def save_rules_to_file(self, filename: str, rules: List[SuricataRule], variables: dict, 
                           tags: dict = None, has_header: bool = False, tracking_enabled: bool = False, 
@@ -321,63 +367,35 @@ class FileManager:
         """
         rule_file_io.save_history_file(suricata_filename, pending_history)
 
-    def _prepare_rules_for_export(self, rules: List, test_mode: bool) -> List:
-        """Prepare rules for export with test mode conversion and action preservation
-        
+    def _prepare_rules_for_export(self, rules: List, test_mode: bool,
+                                  default_drop: bool = False) -> List:
+        """Prepare rules for export.
+
         Args:
-            rules: List of SuricataRule objects
-            test_mode: If True, convert all actions to 'alert' with [TEST-ACTION] prefix
-            
+            rules: List of SuricataRule objects (never modified).
+            test_mode: If True, convert with precedence simulation
+                (src/managers/test_mode_export.py).
+            default_drop: In test mode, also emulate the default action
+                "Application drop established (server-directed only)".
+
         Returns:
-            List of prepared rules (deepcopy if test_mode, original if not)
+            The original list when not in test mode, else the converted rows
+            (comment rows and Added_Rules included).
+
+        Raises:
+            ValueError: In test mode, when the rules cannot be exported
+                (reserved flowbit name, tag-like message, no free SIDs).
         """
         if not test_mode:
             return rules  # Return original rules for normal export
-        
-        from copy import deepcopy
-        export_rules = []
-        
-        for rule in rules:
-            rule_copy = deepcopy(rule)
-            
-            # Only convert actual rules (skip comments and blank lines)
-            if not getattr(rule_copy, 'is_comment', False) and \
-               not getattr(rule_copy, 'is_blank', False):
-                
-                # Store original action for message prefix
-                original_action = rule_copy.action.upper()
-                
-                # Convert action to alert
-                rule_copy.action = 'alert'
-                
-                # Add [TEST-ACTION] prefix with original action
-                prefix = f"[TEST-{original_action}]"
-                if not rule_copy.message.startswith('[TEST'):
-                    rule_copy.message = f"{prefix} {rule_copy.message}"
-                
-                # Update original_options to reflect action change and message prefix
-                if rule_copy.original_options:
-                    import re
-                    # Change action keyword to 'alert'
-                    rule_copy.original_options = re.sub(
-                        r'^(pass|drop|reject|alert)', 
-                        'alert', 
-                        rule_copy.original_options
-                    )
-                    # Add prefix to message
-                    rule_copy.original_options = re.sub(
-                        r'msg:"([^"]*)"',
-                        lambda m: f'msg:"{prefix} {m.group(1)}"' 
-                                 if not m.group(1).startswith('[TEST') 
-                                 else m.group(0),
-                        rule_copy.original_options
-                    )
-            
-            export_rules.append(rule_copy)
-        
-        return export_rules
-    
-    def build_rules_string(self, rules: List, test_mode: bool = False) -> str:
+
+        result = convert_for_test_mode(rules, default_drop=default_drop)
+        if result.error:
+            raise ValueError(result.error)
+        return result.rules
+
+    def build_rules_string(self, rules: List, test_mode: bool = False,
+                           default_drop: bool = False) -> str:
         """Build the exact ``RulesString`` that goes into the rule group.
 
         Single source of truth for the rules-string content shared by the
@@ -389,14 +407,26 @@ class FileManager:
 
         Args:
             rules: List of SuricataRule objects.
-            test_mode: If True, convert actions to alert and prepend the
-                test-mode warning comment.
+            test_mode: If True, convert with precedence simulation and prepend
+                the test-mode warning comment.
+            default_drop: In test mode, add the default drop emulation.
 
         Returns:
             The rules string (UTF-8 text, LF line endings).
-        """
-        export_rules = self._prepare_rules_for_export(rules, test_mode)
 
+        Raises:
+            ValueError: See _prepare_rules_for_export.
+        """
+        export_rules = self._prepare_rules_for_export(rules, test_mode, default_drop)
+        return self._join_rules_string(export_rules, test_mode)
+
+    def _join_rules_string(self, export_rules: List, test_mode: bool) -> str:
+        """Join already-prepared rows into the RulesString (see build_rules_string).
+
+        The generators prepare the rules once (they also need them for the
+        capacity and variable usage) and then call this, so every path builds
+        the string the same way.
+        """
         rules_lines = []
         for rule in export_rules:
             if getattr(rule, 'is_blank', False):
@@ -411,30 +441,12 @@ class FileManager:
         rules_string = '\n'.join(rules_lines)
 
         if test_mode:
-            warning_comment = (
-                "# \u26a0\ufe0f  WARNING: This rule group was exported in TEST MODE\n"
-                "# All rule actions have been converted to 'alert' for safe testing\n"
-                "# Message prefixes show original action: [TEST-DROP], [TEST-PASS], etc.\n"
-                "#\n"
-                "# IMPORTANT PREREQUISITE:\n"
-                "# For test mode to work, your AWS Network Firewall POLICY must be\n"
-                "# configured with NO default drop action.\n"
-                "# Do NOT use: 'Drop all', 'Drop established', or 'Application Layer drop established'\n"
-                "#\n"
-                "# OPTIONAL (Recommended): Add 'Alert all' or 'Alert established' for enhanced visibility\n"
-                "#\n"
-                "# If your policy has ANY default drop action, traffic will be blocked\n"
-                "# regardless of these alert rules. See AWS documentation:\n"
-                "# https://docs.aws.amazon.com/network-firewall/latest/developerguide/suricata-rule-evaluation-order.html\n"
-                "#\n"
-                "# Rules will NOT block or drop traffic (assuming prerequisite met)\n"
-                "# Export again without test mode checkbox for production deployment\n\n"
-            )
-            rules_string = warning_comment + rules_string
+            rules_string = warning_comment_block(self.version) + rules_string
 
         return rules_string
     
-    def check_rules_string_size(self, rules: List, test_mode: bool = False):
+    def check_rules_string_size(self, rules: List, test_mode: bool = False,
+                                default_drop: bool = False):
         """Check the rules string against the AWS 2 MB limit.
 
         Pure (no UI) so it can be unit-tested and reused by every export path.
@@ -443,13 +455,14 @@ class FileManager:
             Tuple ``(within_limit, size_bytes, max_bytes)``. ``within_limit`` is
             True when ``size_bytes <= max_bytes``.
         """
-        rules_string = self.build_rules_string(rules, test_mode)
+        rules_string = self.build_rules_string(rules, test_mode, default_drop)
         size_bytes = len(rules_string.encode('utf-8'))
         return (size_bytes <= self.RULES_STRING_MAX_BYTES, size_bytes,
                 self.RULES_STRING_MAX_BYTES)
     
     def generate_terraform_template(self, rules: List[SuricataRule], variables: dict,
                                    tags: dict = None, test_mode: bool = False,
+                                    default_drop: bool = False,
                                    rule_group_name: str = "suricata-generator-rg") -> str:
         """Generate Terraform template for AWS Network Firewall rule group with optional test mode
         
@@ -457,7 +470,8 @@ class FileManager:
             rules: List of SuricataRule objects
             variables: Variable definitions dictionary
             tags: Tags dictionary (optional, defaults to empty dict)
-            test_mode: If True, convert all actions to 'alert'
+            test_mode: If True, convert with precedence simulation
+            default_drop: In test mode, add the default drop emulation
             rule_group_name: AWS rule group name to embed in the template
                 (resource name/RuleGroupName and the Name tag). Defaults to
                 "suricata-generator-rg" for backward compatibility.
@@ -474,56 +488,17 @@ class FileManager:
         if not is_valid:
             raise ValueError(exclusivity_message)
 
-        # STEP 1: Prepare rules for export (convert to alert-only if test mode)
-        export_rules = self._prepare_rules_for_export(rules, test_mode)
+        # STEP 1: Prepare rules for export (precedence simulation in test mode)
+        export_rules = self._prepare_rules_for_export(rules, test_mode, default_drop)
         
         # STEP 2: Calculate capacity using CONVERTED rules
         actual_capacity = len([r for r in export_rules if not getattr(r, 'is_comment', False) and not getattr(r, 'is_blank', False)])
         capacity = actual_capacity + SuricataConstants.CAPACITY_BUFFER
         
-        # Generate rules string with normalized line endings (LF only)
-        # IMPORTANT: AWS Network Firewall API requires Unix (LF) line endings.
-        # Normalize all line endings to LF to ensure cross-platform compatibility.
-        # This prevents "Illegal rule syntax" errors when using comments on Windows.
-        # See: GitHub issue hashicorp/terraform-provider-aws#40856
-        rules_lines = []
-        for rule in export_rules:
-            if getattr(rule, 'is_blank', False):
-                rules_lines.append('')
-            elif getattr(rule, 'is_comment', False):
-                # Strip any \r characters to ensure Unix line endings
-                clean_comment = rule.comment_text.replace('\r\n', '\n').replace('\r', '')
-                rules_lines.append(clean_comment)
-            else:
-                # Strip any \r characters from rule strings
-                clean_rule = rule.to_string().replace('\r\n', '\n').replace('\r', '')
-                rules_lines.append(clean_rule)
-        
-        # Join with Unix line endings only
-        rules_string = '\n'.join(rules_lines)
-        
-        # Add comprehensive warning if test mode
-        if test_mode:
-            warning_comment = (
-                "# ⚠️  WARNING: This rule group was exported in TEST MODE\n"
-                "# All rule actions have been converted to 'alert' for safe testing\n"
-                "# Message prefixes show original action: [TEST-DROP], [TEST-PASS], etc.\n"
-                "#\n"
-                "# IMPORTANT PREREQUISITE:\n"
-                "# For test mode to work, your AWS Network Firewall POLICY must be\n"
-                "# configured with NO default drop action.\n"
-                "# Do NOT use: 'Drop all', 'Drop established', or 'Application Layer drop established'\n"
-                "#\n"
-                "# OPTIONAL (Recommended): Add 'Alert all' or 'Alert established' for enhanced visibility\n"
-                "#\n"
-                "# If your policy has ANY default drop action, traffic will be blocked\n"
-                "# regardless of these alert rules. See AWS documentation:\n"
-                "# https://docs.aws.amazon.com/network-firewall/latest/developerguide/suricata-rule-evaluation-order.html\n"
-                "#\n"
-                "# Rules will NOT block or drop traffic (assuming prerequisite met)\n"
-                "# Export again without test mode checkbox for production deployment\n\n"
-            )
-            rules_string = warning_comment + rules_string
+        # Rules string: the same builder as build_rules_string (LF line endings,
+        # test-mode warning block). AWS Network Firewall requires LF line endings
+        # (see GitHub issue hashicorp/terraform-provider-aws#40856).
+        rules_string = self._join_rules_string(export_rules, test_mode)
         
         # Analyze variable usage in rules to determine correct types
         variable_usage = self.analyze_variable_usage(export_rules)
@@ -608,10 +583,14 @@ class FileManager:
         
         tags_section += '  }\n'
         
+        description = f"This rule group was created by the Suricata Generator version {self.version}"
+        if test_mode:
+            description = f"{TEMPLATE_DESCRIPTION_PREFIX} {description}"
+
         # Generate template
         template = f'''resource "aws_networkfirewall_rule_group" "suricata_rule_group" {{
   capacity    = {capacity}
-  description = "This rule group was created by the Suricata Generator version {self.version}"
+  description = "{description}"
   name        = "{rule_group_name}"
   type        = "STATEFUL"
   
@@ -632,6 +611,7 @@ EOF
     
     def generate_cloudformation_template(self, rules: List[SuricataRule], variables: dict,
                                         tags: dict = None, test_mode: bool = False,
+                                         default_drop: bool = False,
                                         rule_group_name: str = "suricata-generator-rg") -> str:
         """Generate CloudFormation JSON template for AWS Network Firewall rule group with optional test mode
         
@@ -639,7 +619,8 @@ EOF
             rules: List of SuricataRule objects
             variables: Variable definitions dictionary
             tags: Tags dictionary (optional, defaults to empty dict)
-            test_mode: If True, convert all actions to 'alert'
+            test_mode: If True, convert with precedence simulation
+            default_drop: In test mode, add the default drop emulation
             rule_group_name: AWS rule group name to embed in the template
                 (resource name/RuleGroupName and the Name tag). Defaults to
                 "suricata-generator-rg" for backward compatibility.
@@ -656,65 +637,24 @@ EOF
         if not is_valid:
             raise ValueError(exclusivity_message)
 
-        # STEP 1: Prepare rules for export (convert to alert-only if test mode)
-        export_rules = self._prepare_rules_for_export(rules, test_mode)
+        # STEP 1: Prepare rules for export (precedence simulation in test mode)
+        export_rules = self._prepare_rules_for_export(rules, test_mode, default_drop)
         
         # STEP 2: Calculate capacity using CONVERTED rules
         actual_capacity = len([r for r in export_rules if not getattr(r, 'is_comment', False) and not getattr(r, 'is_blank', False)])
         capacity = actual_capacity + 100
         
-        # Generate rules string with normalized line endings (LF only)
-        # IMPORTANT: AWS Network Firewall API requires Unix (LF) line endings.
-        # Normalize all line endings to LF to ensure cross-platform compatibility.
-        # This prevents "Illegal rule syntax" errors when using comments on Windows.
-        # See: GitHub issue hashicorp/terraform-provider-aws#40856
-        rules_lines = []
-        for rule in export_rules:
-            if getattr(rule, 'is_blank', False):
-                rules_lines.append('')
-            elif getattr(rule, 'is_comment', False):
-                # Strip any \r characters to ensure Unix line endings
-                clean_comment = rule.comment_text.replace('\r\n', '\n').replace('\r', '')
-                rules_lines.append(clean_comment)
-            else:
-                # Strip any \r characters from rule strings
-                clean_rule = rule.to_string().replace('\r\n', '\n').replace('\r', '')
-                rules_lines.append(clean_rule)
-        
-        # Join with Unix line endings only
-        rules_string = '\n'.join(rules_lines)
-        
-        # Add comprehensive warning if test mode
-        if test_mode:
-            warning_comment = (
-                "# ⚠️  WARNING: This rule group was exported in TEST MODE\n"
-                "# All rule actions have been converted to 'alert' for safe testing\n"
-                "# Message prefixes show original action: [TEST-DROP], [TEST-PASS], etc.\n"
-                "#\n"
-                "# IMPORTANT PREREQUISITE:\n"
-                "# For test mode to work, your AWS Network Firewall POLICY must be\n"
-                "# configured with NO default drop action.\n"
-                "# Do NOT use: 'Drop all', 'Drop established', or 'Application Layer drop established'\n"
-                "#\n"
-                "# OPTIONAL (Recommended): Add 'Alert all' or 'Alert established' for enhanced visibility\n"
-                "#\n"
-                "# If your policy has ANY default drop action, traffic will be blocked\n"
-                "# regardless of these alert rules. See AWS documentation:\n"
-                "# https://docs.aws.amazon.com/network-firewall/latest/developerguide/suricata-rule-evaluation-order.html\n"
-                "#\n"
-                "# Rules will NOT block or drop traffic (assuming prerequisite met)\n"
-                "# Export again without test mode checkbox for production deployment\n\n"
-            )
-            rules_string = warning_comment + rules_string
+        # Rules string: the same builder as build_rules_string (LF line endings,
+        # test-mode warning block). AWS Network Firewall requires LF line endings
+        # (see GitHub issue hashicorp/terraform-provider-aws#40856).
+        rules_string = self._join_rules_string(export_rules, test_mode)
         
         # Analyze variable usage in rules to determine correct types
         variable_usage = self.analyze_variable_usage(export_rules)
         
         # Build template structure with conditional description
-        description = (
-            "TEST MODE: All actions converted to alert. Requires policy with no default drop action. "
-            f"Created by Suricata Generator version {self.version}"
-        ) if test_mode else f"Network Firewall Rule Group created by Suricata Generator version {self.version}"
+        description = template_description(self.version) if test_mode else \
+            f"Network Firewall Rule Group created by Suricata Generator version {self.version}"
         
         template = {
             "AWSTemplateFormatVersion": "2010-09-09",
@@ -1341,7 +1281,8 @@ EOF
     
     def deploy_to_aws(self, rules: List, variables: dict, tags: dict = None,
                      rule_group_name: str = None, test_mode: bool = False, 
-                     parent_app = None, region: str = None) -> bool:
+                     parent_app = None, region: str = None,
+                     default_drop: bool = False) -> bool:
         """Deploy rules directly to AWS Network Firewall
         
         Args:
@@ -1349,7 +1290,8 @@ EOF
             variables: Variable definitions dictionary
             tags: Tags dictionary (optional, defaults to empty dict)
             rule_group_name: AWS-compliant rule group name
-            test_mode: If True, convert all actions to 'alert'
+            test_mode: If True, convert with precedence simulation
+            default_drop: In test mode, add the default drop emulation
             parent_app: Reference to parent application for progress updates
             region: AWS region to deploy to (optional, uses default if not specified)
             
@@ -1396,7 +1338,14 @@ EOF
         # AWS rejects a rule group whose RulesString exceeds 2,000,000 bytes,
         # so fail fast with a clear message rather than surfacing an opaque
         # API error.
-        within_limit, size_bytes, max_bytes = self.check_rules_string_size(rules, test_mode)
+        # (The test-mode conversion runs here first; a conversion error stops
+        # the deployment before any AWS call.)
+        try:
+            within_limit, size_bytes, max_bytes = self.check_rules_string_size(
+                rules, test_mode, default_drop)
+        except ValueError as conversion_error:
+            messagebox.showerror("Cannot Export in Test Mode", str(conversion_error))
+            return False
         if not within_limit:
             messagebox.showerror(
                 "Rules Too Large",
@@ -1435,7 +1384,7 @@ EOF
         
         try:
             # STEP 1: Convert rules if test mode
-            export_rules = self._prepare_rules_for_export(rules, test_mode)
+            export_rules = self._prepare_rules_for_export(rules, test_mode, default_drop)
             
             # STEP 2: Calculate capacity
             actual_capacity = len([r for r in export_rules 
@@ -1443,21 +1392,9 @@ EOF
                                  and not getattr(r, 'is_blank', False)])
             capacity = actual_capacity + 100
             
-            # STEP 3: Generate rules string (reuse existing logic with normalized line endings)
-            rules_lines = []
-            for rule in export_rules:
-                if getattr(rule, 'is_blank', False):
-                    rules_lines.append('')
-                elif getattr(rule, 'is_comment', False):
-                    # Strip any \r characters to ensure Unix line endings
-                    clean_comment = rule.comment_text.replace('\r\n', '\n').replace('\r', '')
-                    rules_lines.append(clean_comment)
-                else:
-                    # Strip any \r characters from rule strings
-                    clean_rule = rule.to_string().replace('\r\n', '\n').replace('\r', '')
-                    rules_lines.append(clean_rule)
-            
-            rules_string = '\n'.join(rules_lines)
+            # STEP 3: Generate rules string (same builder as the templates,
+            # including the test-mode warning block)
+            rules_string = self._join_rules_string(export_rules, test_mode)
             
             # STEP 4: Build RuleGroup structure
             rule_group = {
@@ -1583,6 +1520,9 @@ EOF
                     'rule_count': actual_capacity,
                     'capacity': capacity
                 }
+                if test_mode:
+                    export_details['precedence_simulation'] = True
+                    export_details['default_drop_emulation'] = bool(default_drop)
                 action = 'test_export' if test_mode else 'production_export'
                 parent_app.add_history_entry(action, export_details)
             

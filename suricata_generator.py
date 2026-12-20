@@ -1155,6 +1155,14 @@ class SuricataRuleGenerator:
     
     def toggle_tracking(self):
         """Toggle change tracking on/off"""
+        history_deleted = False
+        if self.tracking_enabled and not self.tracking_menu_var.get():
+            # Turning tracking off deletes this file's change history (after
+            # confirmation), so turning it back on later starts a fresh one.
+            ok, history_deleted = self._delete_change_history_for_tracking_off()
+            if not ok:
+                self.tracking_menu_var.set(True)  # cancelled or failed: stays on
+                return
         self.tracking_enabled = self.tracking_menu_var.get()
         self.save_config()
         
@@ -1281,7 +1289,88 @@ class SuricataRuleGenerator:
             else:
                 messagebox.showinfo("Change Tracking", f"Change tracking has been {status}.")
         else:
-            messagebox.showinfo("Change Tracking", f"Change tracking has been {status}.")
+            message = f"Change tracking has been {status}."
+            if history_deleted:
+                message += "\n\nThe change history was deleted."
+            messagebox.showinfo("Change Tracking", message)
+        
+        # Show the new state in the Change History tab
+        if hasattr(self, 'history_text') and hasattr(self, 'ui_manager'):
+            try:
+                self.ui_manager.refresh_history_display()
+            except tk.TclError:
+                pass
+    
+    def _history_path_for_current_file(self):
+        """Path of the open file's .history file (``_unsaved_.history`` in the
+        user_files or temp folder for a file that was never saved)."""
+        if self.current_file:
+            history_filename = self.current_file.replace('.suricata', '.history')
+            if not history_filename.endswith('.history'):
+                history_filename += '.history'
+            return history_filename
+        import tempfile
+        temp_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'user_files')
+        if not os.path.exists(temp_dir):
+            temp_dir = tempfile.gettempdir()
+        return os.path.join(temp_dir, '_unsaved_.history')
+    
+    def _delete_change_history_for_tracking_off(self):
+        """Confirm, then delete the open file's change history.
+        
+        Deletes the .history file (or ``_unsaved_.history``) and clears the
+        unsaved history entries and rule IDs, so turning tracking back on
+        starts a fresh history and no old entry is written into it. Other
+        files' histories are not touched.
+        
+        Returns:
+            tuple: (ok, deleted). ok is False when the user cancelled or the
+            file could not be deleted; tracking then stays on.
+        """
+        history_filename = self._history_path_for_current_file()
+        file_exists = os.path.exists(history_filename)
+        pending_count = len(self.pending_history)
+        
+        if file_exists or pending_count:
+            saved_count = 0
+            if file_exists:
+                try:
+                    from src.managers.revision_manager import RevisionManager
+                    saved_count = len(RevisionManager(history_filename).changes)
+                except Exception:
+                    saved_count = 0
+            total = saved_count + pending_count
+            if self.current_file:
+                what = os.path.basename(history_filename)
+            else:
+                what = "the change history of this unsaved file"
+            if total:
+                what += f" ({total} {'entry' if total == 1 else 'entries'})"
+            proceed = messagebox.askokcancel(
+                "Turn Off Change Tracking",
+                "Turning off change tracking deletes this file's change history:\n\n"
+                f"    {what}\n\n"
+                "Rules can no longer be rolled back to earlier revisions, and "
+                "Analyze Rule Usage will not know the rules' ages. This cannot be "
+                "undone. To keep a copy, copy the .history file before you continue.\n\n"
+                "If you turn change tracking back on later, a new history starts.\n\n"
+                "Delete the change history and turn off change tracking?",
+                icon=messagebox.WARNING, default=messagebox.CANCEL)
+            if not proceed:
+                return False, False
+            if file_exists:
+                try:
+                    os.remove(history_filename)
+                except OSError as e:
+                    messagebox.showerror(
+                        "Change Tracking",
+                        f"Could not delete the change history file:\n{history_filename}\n\n"
+                        f"{e}\n\nChange tracking is still on.")
+                    return False, False
+        
+        self.pending_history.clear()
+        self.rule_guids = {}
+        return True, bool(file_exists or pending_count)
     
     def check_and_enable_existing_tracking(self):
         """Check for existing history file and auto-enable tracking if found"""
@@ -1334,6 +1423,31 @@ class SuricataRuleGenerator:
         self.pending_history.append(entry)
     
 
+    
+    def write_last_export_entry_to_history(self):
+        """Write the export entry just added to pending history straight to the
+        .history file.
+        
+        Exports don't mark the rules file as modified, so a pending export
+        entry used to be lost when the app was closed without saving again.
+        Analyze Rule Usage dates rules from these entries. Only the export
+        entry is written: other pending entries still wait for the next save,
+        as the rules file does. If the write fails, the entry stays pending
+        and is written on the next save.
+        """
+        if not self.tracking_enabled or not self.pending_history:
+            return
+        entry = self.pending_history[-1]
+        if entry.get('action') not in ('production_export', 'test_export'):
+            return
+        from src.managers.rule_file_io import append_history_entries
+        if append_history_entries(self._history_path_for_current_file(), [entry]):
+            self.pending_history.pop()
+            if hasattr(self, 'history_text') and hasattr(self, 'ui_manager'):
+                try:
+                    self.ui_manager.refresh_history_display()
+                except tk.TclError:
+                    pass
     
     def load_rules_from_file(self, filename: str):
         """Load rules from a .suricata file and companion files (.var, .history, .stats)"""
@@ -3770,6 +3884,14 @@ class SuricataRuleGenerator:
                 "Please define these variables in the Variables tab before exporting."
             )
             return
+
+        # STEP 2.62: Block when two @ variables share one ARN; AWS rejects
+        # the rule group (same check as Direct Deploy).
+        arns_ok, duplicate_message = self.file_manager._check_duplicate_reference_arns(
+            self.variables)
+        if not arns_ok:
+            messagebox.showerror("Duplicate Reference ARNs", duplicate_message)
+            return
         
         # STEP 2.65: Duplicate-SID hard block, then ONE aggregate acknowledge
         # dialog for rule errors AWS would reject, validated on the rules as
@@ -3937,6 +4059,7 @@ class SuricataRuleGenerator:
                         export_details['default_drop_emulation'] = default_drop
                     action = 'test_export' if test_mode else 'production_export'
                     self.add_history_entry(action, export_details)
+                    self.write_last_export_entry_to_history()
                 
                 # STEP 5: Show appropriate success message
                 if test_mode:
@@ -4745,6 +4868,19 @@ class SuricataRuleGenerator:
                     f"Cannot deploy with undefined variables:\n\n{var_list}\n\n"
                     "Please define these variables in the Variables tab before deploying."
                 )
+                return
+            # Two @ variables sharing one ARN: AWS rejects the rule group
+            # (same check as Terraform/CloudFormation export).
+            arns_ok, duplicate_message = self.file_manager._check_duplicate_reference_arns(
+                self.variables)
+            if not arns_ok:
+                messagebox.showerror("Duplicate Reference ARNs", duplicate_message,
+                                     parent=dialog)
+                try:
+                    if dialog.winfo_exists():
+                        dialog.grab_set()
+                except tk.TclError:
+                    pass
                 return
             
             # Duplicate-SID hard block, then the aggregate acknowledge dialog
@@ -7151,12 +7287,24 @@ class SuricataRuleGenerator:
             action = rule.action.lower()
             new_actions[action] = new_actions.get(action, 0) + 1
         
+        # SIDs added or changed, for rule ages in Analyze Rule Usage (the
+        # Advanced Editor saves no per-rule snapshots). A rule counts as
+        # changed when its full rule text differs, including its rev; a
+        # renumbered rule shows up as an added SID.
+        added_sids = sorted(sid for sid in new_sids if sid not in original_sids)
+        modified_sids = sorted(
+            sid for sid, new_rule in new_sids.items()
+            if sid in original_sids and new_rule.to_string() != original_sids[sid].to_string()
+        )
+        
         return {
             'rules_before': original_count,
             'rules_after': new_count,
             'rules_added': rules_added,
             'rules_deleted': rules_deleted,
             'rules_modified': rules_modified,
+            'added_sids': added_sids,
+            'modified_sids': modified_sids,
             'original_sid_range': original_sid_range,
             'new_sid_range': new_sid_range,
             'original_actions': original_actions,
@@ -7179,6 +7327,12 @@ class SuricataRuleGenerator:
                         change_summary['rules_deleted'] + 
                         change_summary['rules_modified'])
         
+        # Which SIDs were added / changed (used for rule ages; see
+        # src/analysis/deployment_age.py). Every list is recorded in some entry.
+        added_sids = list(change_summary.get('added_sids') or [])
+        modified_sids = list(change_summary.get('modified_sids') or [])
+        entries_before = len(self.pending_history)
+        
         # For small changes (1-2 rules), track individually but mark as from Advanced Editor
         if total_changes <= 2:
             # Generate individual entries with special marking
@@ -7189,6 +7343,9 @@ class SuricataRuleGenerator:
                     'rules_before': change_summary['rules_before'],
                     'rules_after': change_summary['rules_after']
                 }
+                if added_sids:
+                    details['added_sids'] = added_sids
+                    added_sids = []
                 self.add_history_entry('advanced_editor_rules_added', details)
             
             if change_summary['rules_deleted'] > 0:
@@ -7207,6 +7364,9 @@ class SuricataRuleGenerator:
                     'rules_before': change_summary['rules_before'],
                     'rules_after': change_summary['rules_after']
                 }
+                if modified_sids:
+                    details['modified_sids'] = modified_sids
+                    modified_sids = []
                 self.add_history_entry('advanced_editor_rules_modified', details)
         else:
             # For larger changes, create a summary entry
@@ -7232,7 +7392,35 @@ class SuricataRuleGenerator:
                     'after': change_summary['new_actions']
                 }
             
+            if added_sids:
+                details['added_sids'] = added_sids
+            if modified_sids:
+                details['modified_sids'] = modified_sids
+            added_sids, modified_sids = [], []
             self.add_history_entry('advanced_editor_bulk_changes', details)
+        
+        # SIDs not recorded above (for example a renumbered rule, which leaves
+        # the counts unchanged): attach them to the last entry written here,
+        # or write one entry for them.
+        if added_sids or modified_sids:
+            if len(self.pending_history) > entries_before:
+                last_details = self.pending_history[-1].setdefault('details', {})
+                if added_sids:
+                    last_details['added_sids'] = sorted(set(last_details.get('added_sids', [])) | set(added_sids))
+                if modified_sids:
+                    last_details['modified_sids'] = sorted(set(last_details.get('modified_sids', [])) | set(modified_sids))
+            else:
+                details = {
+                    'count': len(added_sids) + len(modified_sids),
+                    'source': 'advanced_editor',
+                    'rules_before': change_summary['rules_before'],
+                    'rules_after': change_summary['rules_after']
+                }
+                if added_sids:
+                    details['added_sids'] = added_sids
+                if modified_sids:
+                    details['modified_sids'] = modified_sids
+                self.add_history_entry('advanced_editor_rules_modified', details)
     
     def _serialize_rule(self, rule):
         """Convert SuricataRule to JSON-serializable dict"""
@@ -7655,6 +7843,7 @@ class SuricataRuleGenerator:
         from src.analysis.policy_review import PolicyReviewService
         from src.analysis.policy_best_practice import PolicyBestPracticeChecker
         from src.gui.firewall_policy_dialog import FirewallPolicyDialog
+        from src.analysis.policy_facts import not_analyzed_refs
 
         # Source the (facts, PolicySet) from the firewall dialog. Cancel/close
         # returns None → no window, no analysis, no state change (Req 6.10, 9.2).
@@ -7743,6 +7932,24 @@ class SuricataRuleGenerator:
             ],
             "home_net": result.home_net_chosen,
             "home_net_differed": result.home_net_differed,
+            # Where the policy-level $HOME_NET came from (None: the open file)
+            # and the groups that override it with their own value.
+            "home_net_source": result.policy_set.home_net_source,
+            "home_net_detail": result.policy_set.home_net_detail,
+            "group_home_nets": [
+                (group.name, (group.variables.get("$HOME_NET") or {}).get("definition"))
+                for group in result.policy_set.ordered_groups()
+                if isinstance(group.variables.get("$HOME_NET"), dict)
+                and (group.variables.get("$HOME_NET") or {}).get("definition")
+            ],
+            # Stateful groups AWS evaluates but this review did not analyze.
+            "not_analyzed": [
+                {"name": ref.name, "priority": ref.priority, "reason": reason}
+                for ref, reason in not_analyzed_refs(
+                    facts,
+                    {group.origin_path for group in result.policy_set.ordered_groups()},
+                )
+            ],
         }
 
         # Build combined display rules for the AI tab: map each analysis-copy
@@ -7777,6 +7984,9 @@ class SuricataRuleGenerator:
         if current is not None:
             for key, value in (current.variables or {}).items():
                 ai_variables[key] = value
+        if result.policy_set.policy_home_net and "$HOME_NET" not in ai_variables:
+            ai_variables["$HOME_NET"] = {
+                "definition": result.policy_set.policy_home_net, "description": ""}
 
         self.show_analysis_report(
             result.findings,
@@ -7970,6 +8180,7 @@ class SuricataRuleGenerator:
                     definition = var_data
                 if not (definition or "").strip() and var not in undefined_vars:
                     undefined_vars.append(var)
+        additional_vars = None
         if undefined_vars:
             additional_vars = self.get_variable_definitions(undefined_vars)
             if additional_vars is None:
@@ -8006,6 +8217,9 @@ class SuricataRuleGenerator:
             progress_text=progress_text,
             progress_dialog=progress_dialog,
             cancel_requested=cancel_requested,
+            # Values entered for undefined variables (applied to analysis
+            # copies only; the groups themselves are unchanged).
+            variable_overrides=additional_vars,
         )
 
         # Close the progress dialog if still open.
@@ -8034,6 +8248,16 @@ class SuricataRuleGenerator:
             ],
             "home_net": result.home_net_chosen,
             "home_net_differed": result.home_net_differed,
+            # Where the policy-level $HOME_NET came from (None: the open file)
+            # and the groups that override it with their own value.
+            "home_net_source": result.policy_set.home_net_source,
+            "home_net_detail": result.policy_set.home_net_detail,
+            "group_home_nets": [
+                (group.name, (group.variables.get("$HOME_NET") or {}).get("definition"))
+                for group in result.policy_set.ordered_groups()
+                if isinstance(group.variables.get("$HOME_NET"), dict)
+                and (group.variables.get("$HOME_NET") or {}).get("definition")
+            ],
         }
 
         # Build combined display rules for the AI tab: map each analysis-copy

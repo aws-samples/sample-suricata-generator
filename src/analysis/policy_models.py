@@ -27,6 +27,14 @@ GROUP_KIND_CURRENT = "current"
 GROUP_KIND_LOCAL = "local"
 GROUP_KIND_AWS = "aws"  # rule group fetched live from AWS Network Firewall
 
+# Where a Policy_Set's policy-level $HOME_NET came from. ``None`` (the default)
+# is the offline Review Rule Groups path: the value is the open file's
+# (Current_Group's) Rule Variables. The other tokens are set by the live Review
+# Firewall Policy path from the policy itself.
+HOME_NET_SOURCE_POLICY = "policy"            # PolicyVariables HOME_NET
+HOME_NET_SOURCE_VPC_DEFAULT = "vpc_default"  # AWS default: firewall VPC CIDR(s)
+HOME_NET_SOURCE_UNDEFINED = "undefined"      # neither could be determined
+
 
 def _is_analyzable(rule: SuricataRule) -> bool:
     """Return True if a rule participates in conflict analysis.
@@ -124,6 +132,15 @@ class PolicySet:
     """
 
     groups: List[RuleGroupSource] = field(default_factory=list)
+    # Policy-level $HOME_NET context (live Review Firewall Policy path only).
+    # When ``home_net_source`` is None the open file supplies the value.
+    policy_home_net: Optional[str] = None
+    home_net_source: Optional[str] = None
+    home_net_detail: Optional[str] = None
+    # True when the policy has stateful groups this review did not analyze
+    # (AWS-managed, other formats, load failures). Their rules could set
+    # flowbits, so a flowbits:isnotset is then never assumed always true.
+    has_unanalyzed_groups: bool = False
 
     def ordered_groups(self) -> List[RuleGroupSource]:
         """Return groups in Group_Order (the current list order, as-is)."""
@@ -178,6 +195,10 @@ class PolicySet:
         is no current group or the current group does not define $HOME_NET with
         a non-empty definition.
         """
+        if self.home_net_source is not None:
+            # Live policy path: the policy's own value (or the AWS default);
+            # never the open editor's variables.
+            return self.policy_home_net or None
         current = self.current_group()
         if current is None:
             return None

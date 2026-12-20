@@ -156,8 +156,9 @@ The policy's default drop action acts on traffic that no rule matched. Test mode
 Terraform export, CloudFormation export, and Direct Deploy check the rules exactly as they will be exported, in this order:
 
 1. **Undefined variables** (blocks): A variable used in a rule with no definition, including negated (`!$X`, `!@REF`) and grouped (`[$A,10.0.0.0/8]`) forms. `$HOME_NET` and `$EXTERNAL_NET` are exempt, because AWS defines them.
-2. **Duplicate SIDs** (blocks, *new in v2.12.0*): Export or deploy stops until every SID is unique.
-3. **Rules AWS would reject** (*new in v2.12.0*): One dialog lists every rule with an error by line number. Choose **Export anyway** (Terraform/CloudFormation), **Deploy anyway** (Direct Deploy, which warns that the deploy is likely to fail), or **Cancel**.
+2. **Duplicate reference ARNs** (blocks, *new in v2.15.5*): Two `@` variables (Reference Sets or Container Associations) that point to the same ARN. AWS Network Firewall rejects such a rule group, so export or deploy stops with a message that lists each repeated ARN and the variables that use it. Keep one variable for each ARN and update the rules that use the others.
+3. **Duplicate SIDs** (blocks, *new in v2.12.0*): Export or deploy stops until every SID is unique.
+4. **Rules AWS would reject** (*new in v2.12.0*): One dialog lists every rule with an error by line number. Choose **Export anyway** (Terraform/CloudFormation), **Deploy anyway** (Direct Deploy, which warns that the deploy is likely to fail), or **Cancel**.
 
 Cancel writes no file and makes no AWS call. For Direct Deploy, the configuration dialog stays open so you can fix the rules and try again.
 
@@ -173,7 +174,7 @@ For the full list of checks, see [Rule Validation in the README](../README.md#ru
 - **STRICT_ORDER**: Configured automatically
 - **Version Info**: Generator version in metadata
 - **Proper Escaping**: Handles special characters
-- **Validation**: Blocks on undefined variables and duplicate SIDs, then lists rules AWS would reject (see [Pre-Export Rule Validation](#pre-export-rule-validation))
+- **Validation**: Blocks on undefined variables, duplicate reference ARNs and duplicate SIDs, then lists rules AWS would reject (see [Pre-Export Rule Validation](#pre-export-rule-validation))
 
 **Format-Specific Features:**
 
@@ -181,6 +182,7 @@ For the full list of checks, see [Rule Validation in the README](../README.md#ru
 - Complete resource definition with variables
 - No size limits
 - Best for large rule sets (500+ rules)
+- Requires the hashicorp/aws provider 4.48.0 or later (stated in a comment at the top of the file; add the provider to your own `required_providers` block)
 
 **CloudFormation (.cft):**
 - JSON template with validation
@@ -197,6 +199,9 @@ For the full list of checks, see [Rule Validation in the README](../README.md#ru
 
 **Terraform Example:**
 ```hcl
+# Requires the hashicorp/aws provider version 4.48.0 or later.
+# Declare it in your own required_providers block; it is not included here
+# so this file can be added to a configuration that already declares it.
 resource "aws_networkfirewall_rule_group" "suricata_rules" {
   capacity = 150
   type     = "STATEFUL"

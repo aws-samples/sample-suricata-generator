@@ -55,6 +55,31 @@ _POLICY_WIDE_VARS = frozenset({"HOME_NET", "EXTERNAL_NET"})
 # of double-namespacing a token.
 _VAR_REF_RE = re.compile(r"([$@])([A-Za-z_][A-Za-z0-9_]*)")
 
+# A per-group namespaced variable token ("$g1__HOME_NET") as it can appear in
+# analyzer finding text; display text maps it back to the user's name.
+_NS_TOKEN_RE = re.compile(r"([$@])g\d+__(?=[A-Za-z_])")
+
+
+def _negate_spec(spec: str) -> str:
+    """Negate a network spec the way the app derives $EXTERNAL_NET.
+
+    "10.0.0.0/8" -> "!10.0.0.0/8"; "[a,b]" -> "[!a,!b]".
+    """
+    spec = (spec or "").strip()
+    if spec.startswith("[") and spec.endswith("]"):
+        items = [c.strip() for c in spec[1:-1].split(",") if c.strip()]
+        return "[" + ",".join(c if c.startswith("!") else "!" + c for c in items) + "]"
+    return spec if spec.startswith("!") else "!" + spec
+
+
+def _as_var_entry(value) -> Optional[dict]:
+    """Normalize a variable value (str or dict) to the {definition, ...} shape."""
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, str):
+        return {"definition": value, "description": ""}
+    return None
+
 
 class PolicyReviewService:
     """Assembles a Policy_Set into a Combined_Rule_Stream, runs the unchanged
@@ -251,7 +276,7 @@ class PolicyReviewService:
         return f"g{idx}__{name}"
 
     def build_namespaced_variables(
-        self, policy_set: "PolicySet"
+        self, policy_set: "PolicySet", variable_overrides: Optional[Dict] = None
     ) -> Dict[str, dict]:
         """Task 3.1: build ONE combined per-group-namespaced variables dict.
 
@@ -291,12 +316,34 @@ class PolicyReviewService:
         # policy-level concept in AWS (it is group-level only), but the tool's
         # Current_Group carries an auto-derived $EXTERNAL_NET, so we use it as a
         # sensible fallback for groups that omit their own.
-        current = policy_set.current_group()
-        current_vars = (current.variables or {}) if current is not None else {}
-        policy_fallback = {
-            name: current_vars.get(f"${name}")
-            for name in _POLICY_WIDE_VARS
-        }
+        if policy_set.home_net_source is not None:
+            # Live Review Firewall Policy path: resolve from the policy itself,
+            # as AWS Network Firewall does. A group without its own $HOME_NET
+            # uses the policy-level $HOME_NET (or the AWS default, the firewall
+            # VPC CIDR); a group without its own $EXTERNAL_NET uses the
+            # negation of that policy-level value, even when the group defines
+            # its own $HOME_NET. The open editor's variables are never used.
+            policy_home = policy_set.policy_home_net
+            policy_fallback = {
+                "HOME_NET": ({"definition": policy_home, "description": ""}
+                             if policy_home else None),
+                "EXTERNAL_NET": ({"definition": _negate_spec(policy_home), "description": ""}
+                                 if policy_home else None),
+            }
+        else:
+            # Offline Review Rule Groups path: the open file stands in for the
+            # policy level.
+            current = policy_set.current_group()
+            current_vars = (current.variables or {}) if current is not None else {}
+            policy_fallback = {
+                name: current_vars.get(f"${name}")
+                for name in _POLICY_WIDE_VARS
+            }
+        overrides = {}
+        for key, value in (variable_overrides or {}).items():
+            entry = _as_var_entry(value)
+            if key and entry is not None and (entry.get("definition") or "").strip():
+                overrides[key] = entry
 
         for idx, group in enumerate(policy_set.ordered_groups()):
             variables = group.variables or {}
@@ -310,9 +357,16 @@ class PolicyReviewService:
                 namespaced_key = f"{symbol}{self._namespace_token(idx, name)}"
                 # Copy the definition dict so the source group's dict is never
                 # aliased into the analyzer input.
-                namespaced[namespaced_key] = (
-                    dict(value) if isinstance(value, dict) else value
-                )
+                entry = dict(value) if isinstance(value, dict) else value
+                # A value the user entered in the undefined-variable prompt
+                # fills a definition the group left empty (the group itself is
+                # not modified).
+                if key in overrides:
+                    current_def = (entry.get("definition", "") if isinstance(entry, dict)
+                                   else (entry or ""))
+                    if not (current_def or "").strip():
+                        entry = dict(overrides[key])
+                namespaced[namespaced_key] = entry
 
             # For $HOME_NET / $EXTERNAL_NET, ensure this group has a namespaced
             # entry even when it does not define its own — falling back to the
@@ -414,7 +468,7 @@ class PolicyReviewService:
         return analysis_copy
 
     def substitute_and_stitch(
-        self, policy_set: "PolicySet"
+        self, policy_set: "PolicySet", variable_overrides: Optional[Dict] = None
     ) -> Tuple[CombinedStream, Dict[str, dict]]:
         """Task 3.3: per-group substitution + stitch into one Combined_Rule_Stream.
 
@@ -469,7 +523,8 @@ class PolicyReviewService:
             by_rule_id=by_rule_id,
         )
 
-        namespaced_variables = self.build_namespaced_variables(policy_set)
+        namespaced_variables = self.build_namespaced_variables(
+            policy_set, variable_overrides)
 
         return combined, namespaced_variables
 
@@ -519,6 +574,7 @@ class PolicyReviewService:
         progress_text=None,
         progress_dialog=None,
         cancel_requested=None,
+        variable_overrides: Optional[Dict] = None,
     ) -> PolicyReviewResult:
         """Task 4.1: run the multi-group review and return a PolicyReviewResult.
 
@@ -556,7 +612,15 @@ class PolicyReviewService:
             Findings_Dict shape), the combined stream, the policy set, the
             chosen/differed $HOME_NET, and the ``cancelled`` flag.
         """
-        combined, namespaced_variables = self.substitute_and_stitch(policy_set)
+        combined, namespaced_variables = self.substitute_and_stitch(
+            policy_set, variable_overrides)
+
+        # Group-qualified line labels so finding text names each rule's own
+        # rule group and in-group line (not its combined-stream position).
+        line_labels = {
+            index + 1: (attr.group_name, attr.in_group_line)
+            for index, attr in enumerate(combined.attribution)
+        }
 
         home_net_chosen = policy_set.home_net_value()
         home_net_differed = policy_set.home_net_differs()
@@ -582,6 +646,8 @@ class PolicyReviewService:
             progress_text=progress_text,
             progress_dialog=progress_dialog,
             cancel_requested=cancel_requested,
+            line_labels=line_labels,
+            flowbits_complete=not policy_set.has_unanalyzed_groups,
         )
 
         # The analyzer returns early (with partial findings) when cancel is
@@ -709,6 +775,12 @@ class PolicyReviewService:
                 if not isinstance(finding, dict):
                     continue
                 self._attribute_one_finding(finding, combined, by_rule_id)
+                # Display text: map per-group namespaced variable tokens
+                # ("$g1__HOME_NET") back to the user's own names.
+                for text_key in ("issue", "suggestion"):
+                    text_value = finding.get(text_key)
+                    if isinstance(text_value, str):
+                        finding[text_key] = _NS_TOKEN_RE.sub(r"\1", text_value)
 
         return result
 

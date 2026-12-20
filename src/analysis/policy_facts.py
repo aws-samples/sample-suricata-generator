@@ -17,8 +17,8 @@ See .kiro/specs/analyze-firewall-policy/design.md,
 "New: src/analysis/policy_facts.py".
 """
 
-from dataclasses import dataclass
-from typing import List, Optional
+from dataclasses import dataclass, field
+from typing import List, Optional, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -154,6 +154,11 @@ class PolicyFacts:
     has_stateless_refs: bool
     stateless_ref_count: int
     stateful_refs: List[StatefulGroupRef]
+    # AWS default $HOME_NET, read only when the policy does not define one:
+    # the CIDR blocks of the VPC(s) of the firewall(s) that use this policy.
+    home_net_default: Optional[List[str]] = None
+    home_net_default_firewalls: List[str] = field(default_factory=list)
+    home_net_default_error: Optional[str] = None
 
     # ---- derived helpers (pure) ----
 
@@ -204,3 +209,57 @@ class PolicyFacts:
     def has_stateful_refs(self) -> bool:
         """Return True when the policy references >=1 stateful rule group."""
         return bool(self.stateful_refs)
+
+    def effective_home_net(self) -> Tuple[Optional[str], str, Optional[str]]:
+        """Resolve the policy-level $HOME_NET the way AWS Network Firewall does.
+
+        Returns ``(spec, source, detail)``. ``spec`` is a Suricata network
+        specification (a single CIDR, or ``[a,b]``) or None. ``source`` is one
+        of "policy" (PolicyVariables), "vpc_default" (not set in the policy, so
+        AWS uses the CIDR of the firewall's VPC) or "undefined". ``detail``
+        names the firewalls for the default, or why it could not be read.
+        """
+        if self.policy_home_net:
+            return _cidr_spec(self.policy_home_net), "policy", None
+        if self.home_net_default:
+            return (_cidr_spec(self.home_net_default), "vpc_default",
+                    ", ".join(self.home_net_default_firewalls) or None)
+        return None, "undefined", self.home_net_default_error
+
+
+_NOT_ANALYZED_FORMAT_REASONS = {
+    FORMAT_DOMAIN_LIST: "domain list rule group (not Suricata format)",
+    FORMAT_STANDARD: "standard stateful rules (not Suricata format)",
+}
+
+
+def not_analyzed_refs(facts: "PolicyFacts", analyzed_arns) -> List[Tuple[StatefulGroupRef, str]]:
+    """Stateful references the review did not analyze, with the reason.
+
+    AWS still evaluates these groups in priority order, so their rules can
+    decide traffic that the findings don't account for. ``analyzed_arns`` is
+    the set of ARNs whose rules were analyzed.
+    """
+    out: List[Tuple[StatefulGroupRef, str]] = []
+    analyzed = set(analyzed_arns or ())
+    for ref in facts.stateful_refs:
+        if ref.arn in analyzed:
+            continue
+        if not ref.is_customer_owned:
+            reason = "AWS-managed or shared with this account"
+        elif ref.fetch_error:
+            reason = "could not be loaded"
+        elif ref.rule_format in _NOT_ANALYZED_FORMAT_REASONS:
+            reason = _NOT_ANALYZED_FORMAT_REASONS[ref.rule_format]
+        else:
+            reason = "not in Suricata format"
+        out.append((ref, reason))
+    return out
+
+
+def _cidr_spec(cidrs: List[str]) -> str:
+    """One CIDR as-is; several as a bracketed Suricata list."""
+    items = [c.strip() for c in cidrs if c and c.strip()]
+    if len(items) == 1:
+        return items[0]
+    return "[" + ",".join(items) + "]"

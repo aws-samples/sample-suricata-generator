@@ -18,20 +18,22 @@ The CloudWatch Rule Usage Analyzer queries AWS CloudWatch Logs to provide per-ru
 
 ![unused](../images/unused_rules.png)
 
-- Rules >=14 days old with 0 hits - safe to remove
+- Rules deployed for at least the minimum days in production (default 14) with 0 hits - safe to remove
+- A rule's age counts from when its current version was exported (see [Deployment-Aware Intelligence](#deployment-aware-intelligence))
 - **Bulk Actions**: Delete or comment out selected rules
 - **Color Coding**: Green background for confirmed unused status
 - Shows line number, SID, age, message, and rule preview
 
 **3. Unused Rules Tab - Recently Deployed**
-- Rules <14 days old with 0 hits - too new to judge
+- Rules deployed for less than the minimum (default 14 days) with 0 hits - too new to judge
+- Also lists rules added after the last export, with Age shown as **Not deployed**: they are not in AWS yet, so they cannot have hits and are never suggested for removal
 - **Warning Status**: Recommends waiting before removal
 - **Color Coding**: Light yellow background for recent status
 - Shows same columns as Confirmed Unused
 
-**4. Unused Rules Tab - Never Observed**
+**4. Unused Rules Tab - Unknown Age**
 - Unknown age with 0 hits - manual review recommended
-- **Information Status**: Deployment date unavailable
+- **Information Status**: Deployment date unavailable (change tracking off, no export recorded yet, or a rule added by editing the `.suricata` file outside the app)
 - **Color Coding**: Light gray background for unknown status
 - Suggests enabling change tracking for future accuracy
 
@@ -175,9 +177,16 @@ After running analysis once, right-click any rule in the main table:
 The analyzer integrates with your existing change tracking to provide **confidence-based recommendations**:
 
 **With Change Tracking Enabled:**
-- Knows exact age of each rule from revision history
-- Separates recently deployed rules (< X days) from confirmed unused rules
-- Avoids false recommendations to remove rules still being tested
+- A rule's age counts from when its current version reached AWS, not from when you edited it. Change tracking records every edit and every successful export (Terraform, CloudFormation and AWS Direct Deploy), and the whole rule group is exported each time.
+- The age is the number of days since the first export after the rule's last edit. A rule created on day 1 and first exported on day 15 is 0 days old on day 15.
+- **Edited since the last export**: AWS still has the earlier version, so the age is that version's, and the Age column shows `(edited)` (for example `29 (edited)`).
+- **Added after the last export**: the Age column shows **Not deployed** and the rule is listed under Recently Deployed, so it is never suggested for removal.
+- **Unknown Age**: until an export is recorded. Turning change tracking off deletes the file's history, so after it is turned back on, ages start again from the next export. Turning on change tracking saves a starting snapshot of every rule in the file, so those rules get an age from the first export after that. A rule added by editing the `.suricata` file outside the app has no record and stays Unknown Age until it is edited in the app and exported.
+- A Terraform or CloudFormation export counts from the day the file is exported; if you apply it later, the age includes the days before it was applied.
+- Test exports (Export for testing) don't start a rule's age. When the analysis reads a test-mode deployment, it counts test exports instead.
+- **Advanced Editor**: the change history records which rules the Advanced Editor added or changed (a renumbered rule counts as added), so those rules get an age the same way. It saves no rule snapshots, so its edits are not offered for rollback in the Rev dropdown.
+- Rules from additional local files use their own `.history` files the same way.
+- Separates recently deployed rules (less than the minimum days in production) from confirmed unused rules, and avoids recommending removal of rules still being tested
 
 **Without Change Tracking:**
 - All unused rules categorized as "Unknown Age"

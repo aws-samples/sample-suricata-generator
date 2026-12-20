@@ -8,7 +8,9 @@ Extracted from the main application for better modularity and testability.
 Version: See version.py for current version information
 """
 
+import copy
 import functools
+import html as html_module
 import re
 import ipaddress
 from typing import List, Dict, Optional, Set, Tuple
@@ -78,14 +80,109 @@ def _option_views(original_options, content):
     return option_content, keyword_content, keyword_text
 
 
+# flowbits option statement ("flowbits:set,a", "flowbits: isset , a|b").
+_FLOWBITS_STMT_RE = re.compile(r'^\s*flowbits\s*:\s*([A-Za-z]+)\s*(?:,\s*(.*))?$', re.IGNORECASE)
+# flowbits operations that are match conditions.
+_FLOWBITS_CONDITION_OPS = frozenset({'isset', 'isnotset'})
+# flowbits operations that set a bit (for "is this bit ever set?").
+_FLOWBITS_SETTING_OPS = frozenset({'set', 'toggle'})
+
+
+def _bracket_network_list(value):
+    """A variable's network definition as Suricata syntax: an unbracketed
+    comma-separated list ("10.0.0.0/8,!172.16.0.0/12", as AWS IPSet
+    definitions and imported .var values store it) becomes a bracketed group.
+    Anything else is returned unchanged."""
+    if isinstance(value, str):
+        stripped = value.strip()
+        if ',' in stripped and '[' not in stripped:
+            return '[' + stripped + ']'
+    return value
+
+
+def _rule_options_text(rule):
+    """The rule's option statements text (original options, else content)."""
+    return (getattr(rule, 'original_options', None) or getattr(rule, 'content', None) or '')
+
+
+def flowbits_ops(rule):
+    # type: (...) -> List[Tuple[str, List[str]]]
+    """Return the rule's flowbits operations as ``[(op, [names])]``.
+
+    Quote-aware: a ``flowbits:`` inside a quoted value is ignored. ``op`` is
+    lowercased; names split on ``|`` and ``&``. Whitespace around ``:`` and
+    ``,`` is allowed.
+    """
+    ops = []
+    for statement in _split_option_statements(_rule_options_text(rule)):
+        m = _FLOWBITS_STMT_RE.match(statement)
+        if not m:
+            continue
+        names = [n.strip() for n in re.split(r'[|&]', m.group(2) or '') if n.strip()]
+        ops.append((m.group(1).lower(), names))
+    return ops
+
+
+# Option keywords that never change which traffic a rule matches (logging,
+# metadata and state only). Ignored when comparing two rules for shadowing.
+_NON_MATCHING_OPTION_RE = re.compile(
+    r'^\s*(alert|noalert|classtype|priority|metadata|reference|target)\s*(:|$)', re.IGNORECASE)
+
+
+def _comparison_statement(statement):
+    # type: (str) -> bool
+    return not (_FLOWBITS_STMT_RE.match(statement) or _NON_MATCHING_OPTION_RE.match(statement))
+
+
+_KEYWORD_PREFIX_RE = re.compile(r'^\s*([A-Za-z_][A-Za-z0-9_.\-]*)\s*:\s*')
+
+
+def _normalize_statement(statement):
+    # type: (str) -> str
+    """Remove optional spaces after a keyword ("flow: to_server" ->
+    "flow:to_server") and, for flow, around its commas. Quoted values are
+    untouched."""
+    m = _KEYWORD_PREFIX_RE.match(statement)
+    if not m:
+        return statement.strip()
+    name = m.group(1)
+    value = statement[m.end():]
+    if name.lower() == 'flow':
+        value = ','.join(v.strip() for v in value.split(','))
+    return '{0}:{1}'.format(name, value.strip())
+
+
+def _strip_non_matching(text):
+    # type: (str) -> str
+    """Option text for comparing what two rules match: without flowbits and
+    other non-matching statements, with keyword spacing normalized
+    (quote-aware)."""
+    if not text:
+        return text
+    statements = _split_option_statements(text)
+    kept = [_normalize_statement(s) for s in statements if _comparison_statement(s)]
+    if kept == [s.strip() for s in statements]:
+        return text
+    return '; '.join(kept) + (';' if kept else '')
+
+
 class RuleAnalyzer:
     """Analyzes Suricata rules for conflicts, shadowing, and optimization opportunities"""
     
     def __init__(self):
         """Initialize the rule analyzer"""
-        pass
+        # Multi-rule-group line labels for message text (set per run by
+        # analyze_rule_conflicts; None in single-group mode).
+        self._line_labels = None
+        # True while building text for a pair whose rules are in different
+        # rule groups (group names are then added to line references).
+        self._qualify_groups = False
+        # flowbits names some analyzed rule sets (None: not known for this
+        # run, so a flowbits:isnotset is always treated as a real condition).
+        self._flowbits_set_names = None
+        self._flowbits_free = {}
     
-    def analyze_rule_conflicts(self, rules: List[SuricataRule], variables: Dict[str, str], progress_bar=None, progress_text=None, progress_dialog=None, cancel_requested=None) -> Dict[str, List[Dict]]:
+    def analyze_rule_conflicts(self, rules: List[SuricataRule], variables: Dict[str, str], progress_bar=None, progress_text=None, progress_dialog=None, cancel_requested=None, line_labels=None, flowbits_complete=True) -> Dict[str, List[Dict]]:
         """Analyze rules for conflicts and shadowing issues with bidirectional analysis
         
         Args:
@@ -95,15 +192,36 @@ class RuleAnalyzer:
             progress_text: Optional progress text label to update
             progress_dialog: Optional progress dialog to update
             cancel_requested: Optional list with boolean flag for cancellation
+            line_labels: Optional multi-rule-group map of 1-based analyzed line
+                -> (group_name, in_group_line). When given, every line
+                reference in finding text names the rule's own group and
+                in-group line, and ordering advice is group-aware. None (the
+                default) keeps single-group text byte-for-byte unchanged.
+            flowbits_complete: True when ``rules`` holds every rule that could
+                set a flowbit, so a flowbits:isnotset on a bit no rule sets is
+                known to be always true. Pass False when other, unanalyzed
+                rule groups are evaluated in the same policy.
             
         Returns:
             Dictionary with conflict categories: {'critical': [], 'warning': [], 'info': [], 'protocol_layering': [], 'sticky_buffer_order': [], 'udp_flow_established': [], 'protocol_keyword_mismatch': []}
         """
         conflicts = {'critical': [], 'warning': [], 'info': [], 'protocol_layering': [], 'sticky_buffer_order': [], 'udp_flow_established': [], 'protocol_keyword_mismatch': [], 'asymmetric_flow': [], 'reject_unsupported_protocol': [], 'unsupported_keywords': [], 'pcre_restrictions': [], 'priority_strict_order': []}
         self._handshake_drop_findings = {}
+        self._line_labels = line_labels or None
+        self._qualify_groups = False
         
         # Filter out comments and blank lines for analysis
         actual_rules = [r for r in rules if not getattr(r, 'is_comment', False) and not getattr(r, 'is_blank', False)]
+
+        # flowbits names set anywhere in the analyzed rules (for isnotset).
+        self._flowbits_free = {}
+        self._flowbits_ops_cache = {}
+        if flowbits_complete:
+            self._flowbits_set_names = {
+                name for r in actual_rules for op, names in flowbits_ops(r)
+                if op in _FLOWBITS_SETTING_OPS for name in names}
+        else:
+            self._flowbits_set_names = None
         
         # Calculate total operations for progress tracking
         # Main conflict detection: n*(n-1)/2 pairs
@@ -139,6 +257,7 @@ class RuleAnalyzer:
                 rule_b = actual_rules[j]
                 line_a = rules.index(rule_a) + 1
                 line_b = rules.index(rule_b) + 1
+                self._qualify_groups = self._cross_group(line_a, line_b)
                 
                 # Forward check: Does rule A shadow rule B?
                 conflict = self.check_rule_conflict(rule_a, rule_b, line_a, line_b, variables)
@@ -167,6 +286,8 @@ class RuleAnalyzer:
                 if protocol_conflict:
                     conflicts['protocol_layering'].append(protocol_conflict)
         
+        self._qualify_groups = False
+
         # Handshake-drop findings are pairwise; drop the ones an earlier pass
         # rule in the file makes moot (needs the whole rule list).
         self._drop_shielded_handshake_findings(rules, conflicts, variables)
@@ -194,9 +315,9 @@ class RuleAnalyzer:
         contradictory_flow_issues = self.check_contradictory_flow_keywords(rules)
         conflicts['contradictory_flow'] = contradictory_flow_issues
         
-        # Check for packet-scope drop/reject conflicting with flow-scope pass
-        # This was a bug in Suricata <8.0 that has been fixed
-        packet_flow_conflicts = self.check_packet_drop_flow_pass_conflict(rules)
+        # Check for a packet-level drop/reject placed before an application-
+        # layer pass that matches the same traffic
+        packet_flow_conflicts = self.check_packet_drop_flow_pass_conflict(rules, variables)
         conflicts['packet_drop_flow_pass'] = packet_flow_conflicts
         
         # Check for asymmetric flow policies (one direction allowed, other blocked)
@@ -282,6 +403,75 @@ class RuleAnalyzer:
             if hasattr(finding, 'get') and finding.get('sev') is None:
                 tag_finding(finding, Category.PROTOCOL_LAYERING, Severity.WARNING)
     
+    # ------------------------------------------------------------------
+    # Line references and ordering advice in finding text
+    # ------------------------------------------------------------------
+    def _ln(self, line, qualify=None) -> str:
+        """Render a line number for finding text.
+
+        Single-group (no labels): the bare number, exactly as before. Multi-
+        group: the rule's line within its own rule group (never the combined
+        analysis position). When the finding's two rules are in different
+        rule groups, the group name is added ("2 in egress.suricata"); for a
+        same-group finding the report heading already names the group.
+        """
+        labels = self._line_labels
+        if labels:
+            entry = labels.get(line)
+            if entry is not None:
+                group, in_group_line = entry
+                if self._qualify_groups if qualify is None else qualify:
+                    return "{0} in {1}".format(in_group_line, group)
+                return str(in_group_line)
+        return str(line)
+
+    def _group_of(self, line):
+        labels = self._line_labels
+        if not labels:
+            return None
+        entry = labels.get(line)
+        return entry[0] if entry is not None else None
+
+    def _cross_group(self, line_a, line_b) -> bool:
+        """True when the two lines come from different rule groups."""
+        ga = self._group_of(line_a)
+        gb = self._group_of(line_b)
+        return ga is not None and gb is not None and ga != gb
+
+    def _move_advice(self, move_line, before_line) -> str:
+        """'Move line X above line Y', made group-aware across rule groups.
+
+        Across groups (strict order evaluates the groups in policy order), the
+        rule at ``move_line`` is evaluated before the rule at ``before_line``
+        by placing its rule group earlier, or by moving the rule into the other
+        group above that line.
+        """
+        if self._cross_group(move_line, before_line):
+            return ("Make line {m} evaluate before line {b}: place rule group "
+                    "{gm} before rule group {gb} in the policy, or move the rule at "
+                    "line {m} into {gb} above line {b2}").format(
+                        m=self._ln(move_line, True), b=self._ln(before_line, True),
+                        gm=self._group_of(move_line), gb=self._group_of(before_line),
+                        b2=self._labels_in_group_line(before_line))
+        return "Move line {m} above line {b}".format(m=self._ln(move_line), b=self._ln(before_line))
+
+    def _labels_in_group_line(self, line):
+        entry = (self._line_labels or {}).get(line)
+        return entry[1] if entry is not None else line
+
+    def _no_reorder(self, line_a, line_b) -> str:
+        """'Reordering the rules will not change this', covering rule groups
+        when the two rules are in different groups."""
+        if self._cross_group(line_a, line_b):
+            return "Reordering the rules or the rule groups will not change this"
+        return "Reordering the rules will not change this"
+
+    def _earlier(self, line_a, line_b) -> str:
+        """Position phrase for 'rule A is <phrase> than rule B'."""
+        if self._cross_group(line_a, line_b):
+            return "in an earlier rule group"
+        return "earlier in the file"
+
     def check_rule_conflict(self, upper_rule: SuricataRule, lower_rule: SuricataRule, 
                            upper_line: int, lower_line: int, variables: Dict[str, str]) -> Optional[Dict]:
         """Check if upper rule conflicts with lower rule
@@ -296,49 +486,68 @@ class RuleAnalyzer:
         Returns:
             Conflict dictionary if conflict exists, None otherwise
         """
+        # flowbits (observed on AWS Network Firewall, strict order):
+        # * The UPPER rule's flowbits:isset / isnotset are match conditions, so
+        #   it may not match the traffic: the pair is skipped. Exception: an
+        #   isnotset on a bit no analyzed rule sets is always true.
+        # * The upper rule's set / unset / toggle only change state; the rule
+        #   still matches and decides the traffic.
+        # * The LOWER rule's flowbits only narrow what it matches, so they
+        #   never protect it from an earlier pass/drop/reject that covers its
+        #   other conditions.
+        # The comparison below therefore ignores flowbits on both rules.
+        if self._flowbits_conditional(upper_rule):
+            return None
+        upper_cmp = self._without_flowbits(upper_rule)
+        lower_cmp = self._without_flowbits(lower_rule)
+
         # Skip if rules don't overlap in basic parameters
-        if not self.rules_overlap(upper_rule, lower_rule, variables):
+        if not self.rules_overlap(upper_cmp, lower_cmp, variables):
             return None
         
-        # Refined flowbits filtering to catch broad shadowing
-        upper_has_flowbits = self.has_flowbits_dependency(upper_rule)
-        lower_has_flowbits = self.has_flowbits_dependency(lower_rule)
-        
-        # Skip if BOTH rules have flowbits dependencies (they may be part of conditional logic)
-        if upper_has_flowbits and lower_has_flowbits:
-            return None
-        
-        # Skip if only UPPER rule has flowbits (upper rule might be conditional)
-        if upper_has_flowbits and not lower_has_flowbits:
-            return None
-        
-        # IMPORTANT: Do NOT skip if only LOWER rule has flowbits AND upper rule is significantly broader
-        # Example: Broad "drop tcp any any" will shadow "reject tls ... flowbits:set,blocked"
-        # The flowbits in the lower rule are irrelevant because traffic never reaches it
-        if not upper_has_flowbits and lower_has_flowbits:
-            # Check if upper rule is significantly broader
-            if not self.is_significantly_broader(upper_rule, lower_rule):
-                # Upper rule is not significantly broader, so flowbits logic might be intentional
-                return None
-            # Otherwise, continue with conflict detection - this is likely shadowing
-        
-        if self.is_intentional_layered_pattern(upper_rule, lower_rule):
+        if self.is_intentional_layered_pattern(upper_cmp, lower_cmp):
             return None
         
         # Determine conflict severity based on actions
         if upper_rule.action == 'pass' and lower_rule.action in ['drop', 'reject']:
             severity = 'critical'
             issue = f"PASS rule prevents {lower_rule.action.upper()} rule from executing (security bypass)"
-            suggestion = f"Move line {lower_line} above line {upper_line} to ensure blocking occurs"
+            suggestion = self._move_advice(lower_line, upper_line) + " to ensure blocking occurs"
         elif upper_rule.action in ['drop', 'reject'] and lower_rule.action == 'pass':
             severity = 'critical'
             issue = f"{upper_rule.action.upper()} rule prevents PASS rule from executing (security policy violation)"
-            suggestion = f"Move line {lower_line} above line {upper_line} to ensure traffic is allowed as intended"
-        elif upper_rule.action in ['pass', 'drop', 'reject'] and lower_rule.action == 'alert':
+            suggestion = self._move_advice(lower_line, upper_line) + " to ensure traffic is allowed as intended"
+        elif upper_rule.action == 'pass' and lower_rule.action == 'alert':
             severity = 'warning'
-            issue = f"{upper_rule.action.upper()} rule prevents ALERT rule from logging (missing alerts)"
-            suggestion = f"Move line {lower_line} above line {upper_line} to ensure logging occurs"
+            if self._has_noalert(lower_rule) and any(
+                    op in ('set', 'unset', 'toggle') for op, _ in self._cached_flowbits_ops(lower_rule)):
+                issue = (f"PASS rule prevents the ALERT rule at line {self._ln(lower_line)} from running, "
+                         f"so the flowbits it sets or clears are never changed for this traffic")
+                suggestion = (self._move_advice(lower_line, upper_line)
+                              + " so its flowbits are updated before the PASS rule decides the traffic")
+            else:
+                issue = f"{upper_rule.action.upper()} rule prevents ALERT rule from logging (missing alerts)"
+                suggestion = self._move_advice(lower_line, upper_line) + " to ensure logging occurs"
+        elif upper_rule.action in ['drop', 'reject'] and lower_rule.action == 'alert':
+            # Observed on AWS Network Firewall: a drop or reject does not stop
+            # later rules from logging on the same packets.
+            severity = 'info'
+            act = upper_rule.action.upper()
+            issue = (f"The ALERT rule at line {self._ln(lower_line)} still logs this traffic while the "
+                     f"{act} rule at line {self._ln(upper_line)} blocks it: in strict order a drop or "
+                     f"reject does not stop later rules from logging on the same packets, so each "
+                     f"blocked connection is logged by both rules")
+            suggestion = (f"No change is needed if you want both log entries. Otherwise remove line "
+                          f"{self._ln(lower_line)}; the {act} rule already logs the blocked traffic.")
         elif upper_rule.action == lower_rule.action:
+            # An alert does not stop later rules, so two alert rules are not
+            # redundant when one only sets state (flowbits) or is silent
+            # (noalert).
+            if (upper_rule.action == 'alert'
+                    and (self._cached_flowbits_ops(upper_rule) or self._cached_flowbits_ops(lower_rule)
+                         or self._has_state_keywords(upper_rule) or self._has_state_keywords(lower_rule)
+                         or self._has_noalert(upper_rule) or self._has_noalert(lower_rule))):
+                return None
             severity = 'info'
             # Apex+subdomain consolidation: before emitting the generic
             # "redundant" advice, check whether this same-action pair is a
@@ -360,7 +569,7 @@ class RuleAnalyzer:
                 issue, suggestion, severity = consolidation
             else:
                 issue = f"Redundant {upper_rule.action.upper()} rule (same action, overlapping conditions)"
-                suggestion = f"Consider removing line {lower_line} or making it more specific"
+                suggestion = f"Consider removing line {self._ln(lower_line)} or making it more specific"
         else:
             return None
         
@@ -764,7 +973,7 @@ class RuleAnalyzer:
             "together allow access to \"{d}\" and all of its subdomains using "
             "two rules. A single rule using the dotprefix transform can cover "
             "both the apex and its subdomains."
-        ).format(apex=apex_line, sub=sub_line, d=base_domain)
+        ).format(apex=self._ln(apex_line), sub=self._ln(sub_line), d=base_domain)
 
     def _look_alike_domain(self, base_domain):
         # type: (str) -> str
@@ -803,7 +1012,7 @@ class RuleAnalyzer:
             "intended. A single rule using the dotprefix transform matches the "
             "apex and its subdomains precisely, without the look-alike "
             "over-match."
-        ).format(apex=apex_line, sub=sub_line, d=base_domain, look=look_alike)
+        ).format(apex=self._ln(apex_line), sub=self._ln(sub_line), d=base_domain, look=look_alike)
 
     def rules_overlap(self, rule1: SuricataRule, rule2: SuricataRule, variables: Dict[str, str]) -> bool:
         """Check if two rules overlap in their matching conditions"""
@@ -915,6 +1124,7 @@ class RuleAnalyzer:
             # Handle dictionary format from .var files (with "definition" and "description" keys)
             if isinstance(resolved, dict):
                 resolved = resolved.get('definition', resolved)
+                resolved = _bracket_network_list(resolved)
                 if not isinstance(resolved, str):
                     # If definition is not a string, be conservative
                     return None
@@ -978,7 +1188,12 @@ class RuleAnalyzer:
                 resolved = resolved.get('definition', resolved)
                 if not isinstance(resolved, str):
                     return None
-            inner = resolved
+            inner = resolved.strip() if isinstance(resolved, str) else resolved
+            # A variable's value may be stored bracketed ("[a,b]", the app's
+            # .var format) or not ("a,b", AWS IP sets); both list the same set.
+            if isinstance(inner, str) and inner.startswith('[') and inner.endswith(']') \
+                    and '[' not in inner[1:-1]:
+                inner = inner[1:-1]
         # Split the resolved string (or literal operand) on commas.
         networks = set()
         for member in inner.split(','):
@@ -1044,6 +1259,7 @@ class RuleAnalyzer:
                     # Handle dictionary format from .var files
                     if isinstance(resolved, dict):
                         resolved = resolved.get('definition', resolved)
+                        resolved = _bracket_network_list(resolved)
                         if not isinstance(resolved, str):
                             return None
                     excluded_item = resolved
@@ -1067,6 +1283,7 @@ class RuleAnalyzer:
                     # Handle dictionary format from .var files
                     if isinstance(resolved, dict):
                         resolved = resolved.get('definition', resolved)
+                        resolved = _bracket_network_list(resolved)
                         if not isinstance(resolved, str):
                             return None
                     item = resolved
@@ -1158,6 +1375,35 @@ class RuleAnalyzer:
                         # On IP network comparison errors, be conservative
                         continue
             
+            return True
+
+        # Group (or simple) vs group: every network of the specific spec must
+        # lie inside some network of the broader spec and overlap none of the
+        # broader spec's exclusions. This is what lets two rule groups whose
+        # $HOME_NET is the same multi-CIDR list (namespaced per group, so the
+        # variable names differ) be compared.
+        if (broader_spec['type'] in ('simple', 'group')
+                and specific_spec['type'] in ('simple', 'group')
+                and broader_spec['networks'] and specific_spec['networks']):
+            for specific_network in specific_spec['networks']:
+                contained = False
+                for broader_network in broader_spec['networks']:
+                    try:
+                        if (specific_network.version == broader_network.version
+                                and specific_network.subnet_of(broader_network)):
+                            contained = True
+                            break
+                    except (TypeError, ValueError):
+                        continue
+                if not contained:
+                    return False
+                for excluded_net in broader_spec['excluded']:
+                    try:
+                        if (specific_network.version == excluded_net.version
+                                and specific_network.overlaps(excluded_net)):
+                            return False
+                    except (TypeError, ValueError):
+                        return False
             return True
         
         # For other complex scenarios, be conservative
@@ -1557,18 +1803,77 @@ class RuleAnalyzer:
         return flow_keywords
     
     def has_flowbits_dependency(self, rule: SuricataRule) -> bool:
-        """Check if rule has flowbits dependencies that prevent conflicts"""
-        if not rule.content and not rule.original_options:
-            return False
-        
-        # Check the rule's options for flowbits (quoted values masked)
-        content = self._keyword_text(rule)
-        
-        # Rules with flowbits:set typically are conditional and may not conflict
-        if 'flowbits:set,' in content or 'flowbits:isnotset,' in content:
-            return True
-        
+        """True when the rule has any flowbits operation (any op, spacing
+        allowed). Used by the disabled reverse-shadowing check."""
+        return bool(flowbits_ops(rule))
+
+    def _flowbits_conditional(self, rule: SuricataRule) -> bool:
+        """True when the rule's flowbits make it match only conditionally.
+
+        flowbits:isset / isnotset are conditions; set / unset / toggle /
+        noalert only change state. An isnotset on a bit that no analyzed rule
+        sets is always true, so it is not a real condition (only when this run
+        knows every rule that could set a bit).
+        """
+        set_names = self._flowbits_set_names
+        for op, names in self._cached_flowbits_ops(rule):
+            if op == 'isset':
+                return True
+            if op == 'isnotset':
+                if set_names is None or any(n in set_names for n in names) or not names:
+                    return True
         return False
+
+    def _cached_flowbits_ops(self, rule: SuricataRule):
+        cache = getattr(self, '_flowbits_ops_cache', None)
+        if cache is None:
+            cache = self._flowbits_ops_cache = {}
+        hit = cache.get(id(rule))
+        if hit is not None and hit[0] is rule:
+            return hit[1]
+        ops = flowbits_ops(rule)
+        cache[id(rule)] = (rule, ops)
+        return ops
+
+    def _without_flowbits(self, rule: SuricataRule):
+        """A comparison copy of ``rule`` without the options that never change
+        which traffic it matches: flowbits (state) and alert / noalert /
+        classtype / priority / metadata / reference / target. Cached per run;
+        the rule itself is never modified."""
+        cache = getattr(self, '_flowbits_free', None)
+        if cache is None:
+            cache = self._flowbits_free = {}
+        key = id(rule)
+        hit = cache.get(key)
+        if hit is not None and hit[0] is rule:
+            return hit[1]
+        options = _rule_options_text(rule)
+        if _strip_non_matching(options) == options:
+            cache[key] = (rule, rule)
+            return rule
+        clone = copy.copy(rule)
+        original = getattr(rule, 'original_options', None) or ''
+        content = getattr(rule, 'content', None) or ''
+        if original and _from_string_content(original) == content:
+            clone.original_options = _strip_non_matching(original)
+            clone.content = _from_string_content(clone.original_options)
+        else:
+            clone.content = (_strip_non_matching(content) or '').rstrip(';')
+            if original:
+                clone.original_options = _strip_non_matching(original)
+        cache[key] = (rule, clone)
+        return clone
+
+    def _has_state_keywords(self, rule: SuricataRule) -> bool:
+        """True for rules that keep per-flow state (flowint / xbits /
+        hostbits): an alert that updates state is not a redundant copy."""
+        text = self._keyword_text(rule).lower()
+        return bool(re.search(r'(^|;)\s*(flowint|xbits|hostbits)\s*:', text))
+
+    def _has_noalert(self, rule: SuricataRule) -> bool:
+        text = self._keyword_text(rule).lower()
+        return bool(re.search(r'(^|;)\s*noalert\s*(;|$)', text)) or bool(
+            re.search(r'flowbits\s*:\s*noalert', text))
     
     def has_negated_content(self, content: str) -> bool:
         """Check if content has negated matches like content:!"something" or ip_proto:!TCP"""
@@ -1785,12 +2090,12 @@ class RuleAnalyzer:
         # Determine severity - broad rules making specific rules unreachable
         if lower_rule.action in ['pass'] and upper_rule.action in ['drop', 'reject']:
             severity = 'critical'
-            issue = f"Broad {lower_rule.action.upper()} rule at line {lower_line} makes specific {upper_rule.action.upper()} rule unreachable (security bypass)"
-            suggestion = f"Move line {lower_line} after line {upper_line} or make it more specific"
+            issue = f"Broad {lower_rule.action.upper()} rule at line {self._ln(lower_line)} makes specific {upper_rule.action.upper()} rule unreachable (security bypass)"
+            suggestion = f"Move line {self._ln(lower_line)} after line {self._ln(upper_line)} or make it more specific"
         elif lower_rule.action in ['pass', 'drop', 'reject'] and upper_rule.action == 'alert':
             severity = 'warning' 
-            issue = f"Broad {lower_rule.action.upper()} rule at line {lower_line} makes specific ALERT rule unreachable (missing alerts)"
-            suggestion = f"Move line {lower_line} after line {upper_line} or make it more specific"
+            issue = f"Broad {lower_rule.action.upper()} rule at line {self._ln(lower_line)} makes specific ALERT rule unreachable (missing alerts)"
+            suggestion = f"Move line {self._ln(lower_line)} after line {self._ln(upper_line)} or make it more specific"
         else:
             return None
         
@@ -2314,7 +2619,10 @@ class RuleAnalyzer:
             "constrain the higher-priority rule at line {hi} "
             "(add flow keywords, tighten scope, or add a country qualifier) "
             "so it no longer pre-empts the rule at line {lo}"
-        ).format(hi=higher_file_line, lo=lower_file_line)
+        ).format(hi=self._ln(higher_file_line), lo=self._ln(lower_file_line))
+
+        pos = ("file or rule group position" if self._cross_group(upper_line, lower_line)
+               else "file position")
 
         # A file-order move cannot fix type-based processing order, so advise
         # constraining the higher-priority rule (or accepting the behavior).
@@ -2322,14 +2630,14 @@ class RuleAnalyzer:
         if action_kind == 'redundant':
             return (
                 "The rule at line {lo} is not unreachable by reordering "
-                "(IPONLY/type processing order ignores file position); "
+                "(IPONLY/type processing order ignores {pos}); "
                 "{constrain}, or leave as-is if intended."
-            ).format(lo=lower_file_line, constrain=constrain)
+            ).format(lo=self._ln(lower_file_line), constrain=constrain, pos=pos)
         return (
-            "Reordering the rules will not change this (processing order is "
-            "determined by rule type, not file position); {constrain}, or "
+            "{nr} (processing order is "
+            "determined by rule type, not {pos}); {constrain}, or "
             "leave as-is if intended."
-        ).format(constrain=constrain)
+        ).format(nr=self._no_reorder(upper_line, lower_line), pos=pos, constrain=constrain)
 
     def check_rule_type_conflict(self, upper_rule: SuricataRule, lower_rule: SuricataRule,
                                 upper_line: int, lower_line: int, upper_type: str, lower_type: str,
@@ -2457,8 +2765,8 @@ class RuleAnalyzer:
                 "lower rule only for the specific traffic it matches ({eff}); "
                 "the lower rule still applies to all other traffic. No action "
                 "is required unless this overlap was unintended."
-            ).format(hp=higher_type_name, hl=higher_line, lbl=higher_type_label,
-                     lp=lower_type_name, ll=lower_line_num, eff=effect_clause)
+            ).format(hp=higher_type_name, hl=self._ln(higher_line), lbl=higher_type_label,
+                     lp=lower_type_name, ll=self._ln(lower_line_num), eff=effect_clause)
 
         def _reframed_suggestion():
             # Benign partial-pre-emption wording: never "redundant/unreachable"
@@ -2469,7 +2777,7 @@ class RuleAnalyzer:
                 "constrain the higher-priority rule at line {hl} "
                 "(add flow keywords, tighten scope, or adjust the country "
                 "qualifier) so it no longer pre-empts the rule at line {ll}."
-            ).format(hl=higher_line, ll=lower_line_num)
+            ).format(hl=self._ln(higher_line), ll=self._ln(lower_line_num))
 
         if not informational:
             special = self._first_packet_or_handshake_finding(
@@ -2494,8 +2802,8 @@ class RuleAnalyzer:
                     "traffic the higher-priority rule is scoped to block")
                 suggestion = _reframed_suggestion()
             else:
-                issue = (f"{higher_type_name} rule at line {higher_line} ({higher_type_label}) "
-                        f"will be processed before {lower_type_name} rule at line {lower_line_num} due to protocol layering, "
+                issue = (f"{higher_type_name} rule at line {self._ln(higher_line)} ({higher_type_label}) "
+                        f"will be processed before {lower_type_name} rule at line {self._ln(lower_line_num)} due to protocol layering, "
                         f"potentially blocking traffic that should be allowed")
                 suggestion = self.file_order_suggestion(
                     upper_line, lower_line, higher_priority_is_upper, action_kind)
@@ -2517,8 +2825,8 @@ class RuleAnalyzer:
                     "traffic the higher-priority rule is scoped to allow")
                 suggestion = _reframed_suggestion()
             else:
-                issue = (f"{higher_type_name} rule at line {higher_line} ({higher_type_label}) "
-                        f"will be processed before {lower_type_name} rule at line {lower_line_num} due to protocol layering, "
+                issue = (f"{higher_type_name} rule at line {self._ln(higher_line)} ({higher_type_label}) "
+                        f"will be processed before {lower_type_name} rule at line {self._ln(lower_line_num)} due to protocol layering, "
                         f"potentially allowing traffic that should be blocked")
                 suggestion = self.file_order_suggestion(
                     upper_line, lower_line, higher_priority_is_upper, action_kind)
@@ -2540,8 +2848,8 @@ class RuleAnalyzer:
                     "traffic the higher-priority rule is scoped to block")
                 suggestion = _reframed_suggestion()
             else:
-                issue = (f"{higher_type_name} rule at line {higher_line} ({higher_type_label}) "
-                        f"will be processed before {lower_type_name} rule at line {lower_line_num} due to protocol layering, "
+                issue = (f"{higher_type_name} rule at line {self._ln(higher_line)} ({higher_type_label}) "
+                        f"will be processed before {lower_type_name} rule at line {self._ln(lower_line_num)} due to protocol layering, "
                         f"preventing alerts from being generated")
                 suggestion = self.file_order_suggestion(
                     upper_line, lower_line, higher_priority_is_upper, action_kind)
@@ -2563,8 +2871,8 @@ class RuleAnalyzer:
                     "traffic the higher-priority rule is scoped to block")
                 suggestion = _reframed_suggestion()
             else:
-                issue = (f"{higher_type_name} rule at line {higher_line} ({higher_type_label}) "
-                        f"will be processed before {lower_type_name} rule at line {lower_line_num} due to protocol layering, "
+                issue = (f"{higher_type_name} rule at line {self._ln(higher_line)} ({higher_type_label}) "
+                        f"will be processed before {lower_type_name} rule at line {self._ln(lower_line_num)} due to protocol layering, "
                         f"making the lower rule redundant")
                 suggestion = self.file_order_suggestion(
                     upper_line, lower_line, higher_priority_is_upper, action_kind)
@@ -2720,11 +3028,11 @@ class RuleAnalyzer:
         if (upper_rule.action in ['drop', 'reject'] and 
             lower_rule.action == 'pass'):
             
-            issue = (f"{upper_rule.protocol.upper()} rule at line {upper_line} will be processed before "
-                    f"{lower_rule.protocol.upper()} rule at line {lower_line} (same rule type), "
+            issue = (f"{upper_rule.protocol.upper()} rule at line {self._ln(upper_line)} will be processed before "
+                    f"{lower_rule.protocol.upper()} rule at line {self._ln(lower_line)} (same rule type), "
                     f"potentially blocking traffic that should be allowed")
             
-            suggestion = f"Move line {lower_line} above line {upper_line} to ensure traffic is allowed as intended"
+            suggestion = self._move_advice(lower_line, upper_line) + " to ensure traffic is allowed as intended"
             
             return {
                 'upper_rule': upper_rule,
@@ -2739,11 +3047,11 @@ class RuleAnalyzer:
         elif (upper_rule.action == 'pass' and 
               lower_rule.action in ['drop', 'reject']):
             
-            issue = (f"{upper_rule.protocol.upper()} rule at line {upper_line} will be processed before "
-                    f"{lower_rule.protocol.upper()} rule at line {lower_line} (same rule type), "
+            issue = (f"{upper_rule.protocol.upper()} rule at line {self._ln(upper_line)} will be processed before "
+                    f"{lower_rule.protocol.upper()} rule at line {self._ln(lower_line)} (same rule type), "
                     f"potentially allowing traffic that should be blocked")
             
-            suggestion = f"Move line {lower_line} above line {upper_line} to ensure traffic is blocked as intended"
+            suggestion = self._move_advice(lower_line, upper_line) + " to ensure traffic is blocked as intended"
             
             return {
                 'upper_rule': upper_rule,
@@ -2785,10 +3093,10 @@ class RuleAnalyzer:
             if (upper_rule.action in ['drop', 'reject'] and 
                 lower_rule.action == 'pass'):
                 
-                issue = (f"{low_level_protocol} rule at line {upper_line} will be processed before {higher_protocol_name} rule at line {lower_line} "
+                issue = (f"{low_level_protocol} rule at line {self._ln(upper_line)} will be processed before {higher_protocol_name} rule at line {self._ln(lower_line)} "
                         f"due to protocol layering, potentially blocking traffic that should be allowed")
                 
-                suggestion = f"Add flow keywords (e.g., 'flow:established;') to line {upper_line} or move {higher_protocol_name} rule above {low_level_protocol} rule"
+                suggestion = f"Add flow keywords (e.g., 'flow:established;') to line {self._ln(upper_line)} or move {higher_protocol_name} rule above {low_level_protocol} rule"
                 
                 return {
                     'upper_rule': upper_rule,
@@ -2803,10 +3111,10 @@ class RuleAnalyzer:
             elif (upper_rule.action == 'pass' and 
                   lower_rule.action in ['drop', 'reject']):
                 
-                issue = (f"{low_level_protocol} rule at line {upper_line} will be processed before {higher_protocol_name} rule at line {lower_line} "
+                issue = (f"{low_level_protocol} rule at line {self._ln(upper_line)} will be processed before {higher_protocol_name} rule at line {self._ln(lower_line)} "
                         f"due to protocol layering, potentially allowing traffic that should be blocked")
                 
-                suggestion = f"Add flow keywords (e.g., 'flow:established;') to line {upper_line}"
+                suggestion = f"Add flow keywords (e.g., 'flow:established;') to line {self._ln(upper_line)}"
                 
                 return {
                     'upper_rule': upper_rule,
@@ -2821,10 +3129,10 @@ class RuleAnalyzer:
             elif (upper_rule.action in ['pass', 'drop', 'reject'] and 
                   lower_rule.action == 'alert'):
                 
-                issue = (f"{low_level_protocol} rule at line {upper_line} will be processed before {higher_protocol_name} rule at line {lower_line} "
+                issue = (f"{low_level_protocol} rule at line {self._ln(upper_line)} will be processed before {higher_protocol_name} rule at line {self._ln(lower_line)} "
                         f"due to protocol layering, potentially preventing alerts from being generated")
                 
-                suggestion = f"Add flow keywords (e.g., 'flow:established;') to line {upper_line}"
+                suggestion = f"Add flow keywords (e.g., 'flow:established;') to line {self._ln(upper_line)}"
                 
                 return {
                     'upper_rule': upper_rule,
@@ -2839,10 +3147,10 @@ class RuleAnalyzer:
             elif (upper_rule.action in ['drop', 'reject'] and 
                   lower_rule.action in ['drop', 'reject']):
                 
-                issue = (f"{low_level_protocol} rule at line {upper_line} will be processed before {higher_protocol_name} rule at line {lower_line} "
+                issue = (f"{low_level_protocol} rule at line {self._ln(upper_line)} will be processed before {higher_protocol_name} rule at line {self._ln(lower_line)} "
                         f"due to protocol layering, potentially interfering with application-layer processing")
                 
-                suggestion = f"Add flow keywords (e.g., 'flow:established;') to line {upper_line}"
+                suggestion = f"Add flow keywords (e.g., 'flow:established;') to line {self._ln(upper_line)}"
                 
                 return {
                     'upper_rule': upper_rule,
@@ -2878,10 +3186,10 @@ class RuleAnalyzer:
             if (upper_rule.action in ['drop', 'reject'] and 
                 lower_rule.action == 'pass'):
                 
-                issue = (f"Broad {protocol_name} rule at line {lower_line} without flow keywords may interfere with "
-                        f"{higher_protocol_name} rule at line {upper_line} in some scenarios")
+                issue = (f"Broad {protocol_name} rule at line {self._ln(lower_line)} without flow keywords may interfere with "
+                        f"{higher_protocol_name} rule at line {self._ln(upper_line)} in some scenarios")
                 
-                suggestion = f"Add flow keywords (e.g., 'flow:established;') to line {lower_line}"
+                suggestion = f"Add flow keywords (e.g., 'flow:established;') to line {self._ln(lower_line)}"
                 
                 return {
                     'upper_rule': upper_rule,
@@ -3191,6 +3499,14 @@ class RuleAnalyzer:
         if (rule.protocol or '').lower() != 'tcp':
             return False
         names, tokens = self._match_keywords_and_flow(rule)
+        # flowbits do not stop a rule from acting on the handshake, except
+        # isset: no bit is set yet on a connection's first packets. Observed
+        # on AWS Network Firewall: "reject tcp ... (flowbits:isnotset,x;
+        # flow:to_server;)" rejects the SYN.
+        if 'flowbits' in names:
+            if any(op == 'isset' for op, _ in flowbits_ops(rule)):
+                return False
+            names = names - {'flowbits'}
         if names != {'flow'} or not tokens:
             return False
         return tokens <= {'to_server', 'from_client', 'stateless'}
@@ -3259,8 +3575,12 @@ class RuleAnalyzer:
         blocking = ('drop', 'reject')
         hp = higher_rule.protocol.upper()
         lp = lower_rule_pl.protocol.upper()
-        hl = higher_line
-        ll = lower_line_pl
+        hl = self._ln(higher_line)
+        ll = self._ln(lower_line_pl)
+        # Position / reordering phrases: across rule groups, strict order
+        # evaluates the groups in policy order, so name the groups.
+        no_reorder = self._no_reorder(higher_line, lower_line_pl)
+        earlier = self._earlier(higher_line, lower_line_pl)
 
         def finding(issue, suggestion):
             return {
@@ -3283,20 +3603,20 @@ class RuleAnalyzer:
                    "flow:established,to_server) so it only acts after the handshake").format(hl=hl)
             if l_action == 'pass':
                 made = finding(cause + ", potentially blocking traffic that should be allowed",
-                               "Reordering the rules will not change this; " + fix +
+                               no_reorder + "; " + fix +
                                ", or leave as-is if intended.")
             elif l_action == 'alert':
                 made = finding(cause + ", preventing alerts from being generated",
-                               "Reordering the rules will not change this; " + fix +
+                               no_reorder + "; " + fix +
                                ", or leave as-is if intended.")
             elif l_action in blocking:
                 made = finding(cause + ", making the rule at line {ll} redundant".format(ll=ll),
-                               "Reordering the rules will not change this. Remove line {ll}, "
-                               "or {fix}, or leave as-is if intended.".format(ll=ll, fix=fix))
+                               (no_reorder + ". Remove line {ll}, "
+                                "or {fix}, or leave as-is if intended.").format(ll=ll, fix=fix))
             else:
                 return None
             # Re-checked against the whole file in analyze_rule_conflicts.
-            self._handshake_drop_meta()[id(made)] = (higher_rule, lower_rule_pl, hl)
+            self._handshake_drop_meta()[id(made)] = (higher_rule, lower_rule_pl, higher_line)
             return (made, Severity.WARNING)
 
         if (self.get_detailed_suricata_rule_type(higher_rule) != 'SIG_TYPE_IPONLY'
@@ -3307,10 +3627,25 @@ class RuleAnalyzer:
         reply = self._ip_only_rule_matches_reply(higher_rule, lower_rule_pl, variables)
         # Which servers' replies the IP-only rule can match: those whose
         # address is in its source range.
-        if (higher_rule.src_net or '').strip().lower() == 'any':
-            reply_servers = "from any server (its source is 'any')"
+        # For a bidirectional ('<>') IP-only rule whose two sides cover the
+        # packet rule's client and server sides, the reply it matches comes
+        # from the packet rule's servers (narrowed to the IP-only rule's
+        # range when that is smaller).
+        bidir = (higher_rule.direction == '<>'
+                 and self.networks_overlap_loose(higher_rule.src_net, lower_rule_pl.src_net, variables)
+                 and self.networks_overlap_loose(higher_rule.dst_net, lower_rule_pl.dst_net, variables))
+        if bidir:
+            if self.is_network_equal_or_broader(higher_rule.dst_net, lower_rule_pl.dst_net, variables):
+                server_side = lower_rule_pl.dst_net
+            else:
+                server_side = higher_rule.dst_net
         else:
-            reply_servers = "from servers in {srv}".format(srv=higher_rule.src_net)
+            server_side = higher_rule.src_net
+        if (server_side or '').strip().lower() == 'any':
+            reply_servers = ("from any server" if bidir
+                             else "from any server (its source is 'any')")
+        else:
+            reply_servers = "from servers in {srv}".format(srv=server_side)
 
         # IP-only drop/reject vs packet pass.
         if h_action in blocking and l_action == 'pass':
@@ -3319,25 +3654,25 @@ class RuleAnalyzer:
                 if not reply:
                     return (None, None)
                 return (finding(
-                    "{lp} pass rule at line {ll} is earlier in the file and allows the client's "
+                    "{lp} pass rule at line {ll} is {earlier} and allows the client's "
                     "first packet, but the {hp} rule at line {hl} ({lbl}) also matches the first "
                     "reply packet {srv}, so those flows are still blocked".format(
-                        lp=lp, ll=ll, hp=hp, hl=hl, lbl=higher_label, srv=reply_servers),
+                        lp=lp, ll=ll, hp=hp, hl=hl, lbl=higher_label, srv=reply_servers, earlier=earlier),
                     "If those servers should be reachable, narrow line {hl} so it does not "
                     "match their replies; otherwise leave as-is if intended.".format(hl=hl)),
                     Severity.WARNING)
-            suggestion = ("Move line {ll} above line {hl} so the pass decides the client's first "
-                          "packet.").format(ll=ll, hl=hl)
+            suggestion = (self._move_advice(lower_line_pl, higher_line)
+                          + " so the pass decides the client's first packet.")
             if reply:
                 suggestion += (" Line {hl} would still block the reply {srv}, so also narrow "
                                "line {hl} if those servers should be reachable.").format(
                                    hl=hl, srv=reply_servers)
             suggestion += " Or leave as-is if intended."
             return (finding(
-                "{hp} rule at line {hl} ({lbl}) is earlier in the file than the {lp} pass rule at "
+                "{hp} rule at line {hl} ({lbl}) is {earlier} than the {lp} pass rule at "
                 "line {ll}, so it decides the client's first packet and blocks the whole "
                 "flow, potentially blocking traffic that should be allowed".format(
-                    hp=hp, hl=hl, lbl=higher_label, lp=lp, ll=ll),
+                    hp=hp, hl=hl, lbl=higher_label, lp=lp, ll=ll, earlier=earlier),
                 suggestion),
                 Severity.WARNING)
 
@@ -3354,21 +3689,21 @@ class RuleAnalyzer:
                 # Allow-specific-then-deny-the-rest: the drop still applies to
                 # all traffic the pass does not match.
                 return (finding(
-                    "{hp} pass rule at line {hl} ({lbl}) is earlier in the file than the {lp} {act} "
+                    "{hp} pass rule at line {hl} ({lbl}) is {earlier} than the {lp} {act} "
                     "rule at line {ll}, so it decides the client's first packet and allows the whole "
                     "flow for the traffic it matches; line {ll} still applies to all other "
-                    "traffic".format(hp=hp, hl=hl, lbl=higher_label, lp=lp, act=l_action, ll=ll),
+                    "traffic".format(hp=hp, hl=hl, lbl=higher_label, lp=lp, act=l_action, ll=ll, earlier=earlier),
                     "No change is needed if line {hl} is an intended exception to line {ll}; "
                     "otherwise narrow line {hl}.".format(hl=hl, ll=ll)),
                     Severity.INFORMATIONAL)
             return (finding(
-                "{hp} pass rule at line {hl} ({lbl}) is earlier in the file than the {lp} {act} "
+                "{hp} pass rule at line {hl} ({lbl}) is {earlier} than the {lp} {act} "
                 "rule at line {ll}, so it decides the client's first packet and allows the whole "
                 "flow; the rule at line {ll} never acts on it, potentially allowing traffic "
                 "that should be blocked".format(
-                    hp=hp, hl=hl, lbl=higher_label, lp=lp, act=l_action, ll=ll),
-                "Move line {ll} above line {hl} so it decides the client's first packet, or leave "
-                "as-is if intended.".format(ll=ll, hl=hl)),
+                    hp=hp, hl=hl, lbl=higher_label, lp=lp, act=l_action, ll=ll, earlier=earlier),
+                (self._move_advice(lower_line_pl, higher_line)
+                 + " so it decides the client's first packet, or leave as-is if intended.")),
                 Severity.WARNING)
 
         # IP-only drop/reject vs packet alert (either order).
@@ -3378,9 +3713,9 @@ class RuleAnalyzer:
                 "{hp} rule at line {hl} ({lbl}) then blocks the whole flow, so line {ll} "
                 "cannot alert on any later packet of that flow".format(
                     lp=lp, ll=ll, hp=hp, hl=hl, lbl=higher_label),
-                "Reordering the rules will not change this. No change is needed if one alert per "
-                "blocked flow is enough; otherwise narrow line {hl} so it does not match "
-                "this traffic.".format(hl=hl)),
+                (no_reorder + ". No change is needed if one alert per "
+                 "blocked flow is enough; otherwise narrow line {hl} so it does not match "
+                 "this traffic.").format(hl=hl)),
                 Severity.INFORMATIONAL)
 
         # IP-only drop/reject vs packet drop/reject (either order).
@@ -3389,8 +3724,8 @@ class RuleAnalyzer:
                 "Both rules match the client's first packet; the {hp} rule at line {hl} ({lbl}) "
                 "then blocks the whole flow, making the rule at line {ll} redundant".format(
                     hp=hp, hl=hl, lbl=higher_label, ll=ll),
-                "Reordering the rules will not change this. Remove line {ll} or narrow line {hl} "
-                "if the overlap was unintended, or leave as-is if intended.".format(ll=ll, hl=hl)),
+                (no_reorder + ". Remove line {ll} or narrow line {hl} "
+                 "if the overlap was unintended, or leave as-is if intended.").format(ll=ll, hl=hl)),
                 Severity.WARNING)
 
         return None
@@ -4255,71 +4590,84 @@ class RuleAnalyzer:
         
         return issues
     
-    def check_packet_drop_flow_pass_conflict(self, rules: List[SuricataRule]) -> List[Dict]:
-        """Check for packet-scope DROP/REJECT conflicting with flow-scope PASS
-        
-        In Suricata versions before 8.0, packet-scope drop/reject and flow-scope pass
-        had ambiguous behavior. This was fixed in Suricata 8.0 with deconfliction logic.
-        
-        See: https://redmine.openinfosecfoundation.org/issues/7653
-        
+    def check_packet_drop_flow_pass_conflict(self, rules: List[SuricataRule],
+                                             variables: Optional[Dict[str, str]] = None) -> List[Dict]:
+        """Check for a packet-level DROP/REJECT placed before an application-
+        layer PASS that matches the same traffic.
+
+        In strict order the earlier packet-level drop acts on the flow's packets
+        before the application-layer pass can match, so the traffic is blocked;
+        placing the pass first lets it decide the flow (observed on AWS Network
+        Firewall with a ``flow:established,to_server`` drop and a ``tls.sni``
+        pass, in both orders).
+
+        A drop whose flow option lacks 'established' drops the TCP handshake
+        whatever the order; that case is reported by the protocol-layering
+        check (with the correct "add 'established'" fix), so it is skipped
+        here to avoid contradictory advice.
+
         Args:
             rules: List of SuricataRule objects to analyze
-            
+            variables: Network variable definitions (so rules that use
+                different, non-overlapping variable values are not paired)
+
         Returns:
             List of dictionaries describing packet/flow action conflicts
         """
         issues = []
-        
+        variables = variables or {}
+
         # Filter out comments and blank lines
         actual_rules = [r for r in rules if not getattr(r, 'is_comment', False) and not getattr(r, 'is_blank', False)]
-        
-        # Group rules by type for analysis
+
         for i in range(len(actual_rules)):
+            rule1 = actual_rules[i]
+            type1 = self.get_suricata_rule_type(rule1)
+            if not (type1 == 'SIG_TYPE_PKT' and rule1.action.lower() in ['drop', 'reject']):
+                continue
+            # Handshake drops are reported by the protocol-layering check.
+            if self._pkt_rule_acts_on_handshake(rule1):
+                continue
             for j in range(i + 1, len(actual_rules)):
-                rule1 = actual_rules[i]
                 rule2 = actual_rules[j]
+                type2 = self.get_suricata_rule_type(rule2)
+                if not (type2 == 'SIG_TYPE_APPLAYER' and rule2.action.lower() == 'pass'):
+                    continue
+                if not self.rules_could_match_same_traffic(rule1, rule2, variables):
+                    continue
+                # Skip if rules use different detection mechanisms
+                # (e.g., one uses geoip and the other uses domain matching)
+                rule1_content = self._keyword_content(rule1).lower()
+                rule2_content = self._keyword_content(rule2).lower()
+                if self.uses_different_detection_mechanisms(rule1_content, rule2_content):
+                    continue
+                if self.has_geographic_specificity(rule1_content, rule2_content):
+                    continue
+
                 line1 = rules.index(rule1) + 1
                 line2 = rules.index(rule2) + 1
-                
-                # Get rule types
-                type1 = self.get_suricata_rule_type(rule1)
-                type2 = self.get_suricata_rule_type(rule2)
-                
-                # Check if one is packet-scope DROP/REJECT and other is flow-scope PASS
-                is_packet_drop = (type1 == 'SIG_TYPE_PKT' and rule1.action.lower() in ['drop', 'reject'])
-                is_flow_pass = (type2 == 'SIG_TYPE_APPLAYER' and rule2.action.lower() == 'pass')
-                
-                if is_packet_drop and is_flow_pass:
-                    # Check if they could match same traffic
-                    if self.rules_could_match_same_traffic(rule1, rule2, {}):
-                        # Additional filter: Skip if rules use different detection mechanisms
-                        # (e.g., one uses geoip and the other uses domain matching)
-                        rule1_content = self._keyword_content(rule1).lower()
-                        rule2_content = self._keyword_content(rule2).lower()
-                        
-                        if self.uses_different_detection_mechanisms(rule1_content, rule2_content):
-                            continue
-                        
-                        # Skip if one has geographic specificity and they use different mechanisms
-                        if self.has_geographic_specificity(rule1_content, rule2_content):
-                            continue
-                        
-                        issue = {
-                            'line1': line1,
-                            'line2': line2,
-                            'rule1': rule1,
-                            'rule2': rule2,
-                            'issue': (f"Packet-scope {rule1.action.upper()} rule at line {line1} conflicts with flow-scope PASS rule at line {line2}. "
-                                     f"Behavior was ambiguous in Suricata <8.0 (fixed in 8.0+). "
-                                     f"Current AWS Network Firewall may block this traffic."),
-                            'suggestion': f"Move PASS rule (line {line2}) before {rule1.action.upper()} rule (line {line1}), or ensure rules don't overlap. See: https://redmine.openinfosecfoundation.org/issues/7653",
-                            'severity': 'warning'
-                        }
-                        issues.append(issue)
-        
+                act = rule1.action.upper()
+                self._qualify_groups = self._cross_group(line1, line2)
+                issues.append({
+                    'line1': line1,
+                    'line2': line2,
+                    'rule1': rule1,
+                    'rule2': rule2,
+                    'issue': ("Packet-level {act} rule at line {l1} is {earlier} than the "
+                              "application-layer PASS rule at line {l2} and matches the same "
+                              "traffic, so it acts on the flow's packets before the PASS rule "
+                              "can match, blocking traffic that line {l2} should allow").format(
+                                  act=act, l1=self._ln(line1), l2=self._ln(line2),
+                                  earlier=self._earlier(line1, line2)),
+                    'suggestion': ("{move} so the PASS rule decides the flow first, or narrow "
+                                   "the rules so they do not overlap, or leave as-is if "
+                                   "intended.").format(move=self._move_advice(line2, line1)),
+                    'severity': 'warning'
+                })
+                self._qualify_groups = False
+
         return issues
-    
+
     def check_asymmetric_flow_policies(self, rules: List[SuricataRule], variables: Dict[str, str]) -> List[Dict]:
         """Check for asymmetric flow policies that allow one direction but block the other
         
@@ -4351,9 +4699,11 @@ class RuleAnalyzer:
                 line_b = rules.index(rule_b) + 1
                 
                 # Check if these rules create an asymmetric flow policy
+                self._qualify_groups = self._cross_group(line_a, line_b)
                 asymmetric_issue = self.check_asymmetric_flow_pair(
                     rule_a, rule_b, line_a, line_b, variables
                 )
+                self._qualify_groups = False
                 if asymmetric_issue:
                     issues.append(asymmetric_issue)
         
@@ -4462,15 +4812,15 @@ class RuleAnalyzer:
         # Build issue description
         if to_server_action in allow_actions and to_client_action in block_actions:
             issue = (f"{severity_text}: Asymmetric flow policy detected. "
-                    f"Client→Server traffic is {to_server_action.upper()} (line {to_server_line}), "
-                    f"but Server→Client response is {to_client_action.upper()} (line {to_client_line}). "
+                    f"Client→Server traffic is {to_server_action.upper()} (line {self._ln(to_server_line)}), "
+                    f"but Server→Client response is {to_client_action.upper()} (line {self._ln(to_client_line)}). "
                     f"{impact_text}")
             suggestion = (f"Either block both directions or allow both directions. "
                          f"Bidirectional communication requires traffic flow in both directions.")
         else:
             issue = (f"{severity_text}: Asymmetric flow policy detected. "
-                    f"Server→Client traffic is {to_client_action.upper()} (line {to_client_line}), "
-                    f"but Client→Server traffic is {to_server_action.upper()} (line {to_server_line}). "
+                    f"Server→Client traffic is {to_client_action.upper()} (line {self._ln(to_client_line)}), "
+                    f"but Client→Server traffic is {to_server_action.upper()} (line {self._ln(to_server_line)}). "
                     f"{impact_text}")
             suggestion = (f"Either block both directions or allow both directions. "
                          f"Bidirectional communication requires traffic flow in both directions.")
@@ -4869,73 +5219,24 @@ class RuleAnalyzer:
         return self._format_line_ref(line_value, rule_attr)
 
     def _suggestion_text(self, conflict, attribution):
-        """Return the suggestion/action text, made group-aware when applicable.
+        """Return the finding's suggestion/action text.
 
-        For a Cross_Group_Finding (the finding's two rules originate from two
-        different Rule_Groups, ``_attribution["cross_group"] is True``), the
-        intra-file "move line X above line Y" guidance does not apply, so a
-        group-aware action is produced instead: reorder the groups (move the
-        group that must win higher in the evaluation list) or move a rule
-        between groups (Req 7.8). For same-group and single-group findings the
-        stored ``suggestion`` is returned verbatim (today's exact text, Req 7.9).
-
-        Args:
-            conflict: The finding dict.
-            attribution: The generator's ``attribution`` argument (on/off flag).
-
-        Returns:
-            The action/suggestion string to display.
+        In multi-rule-group runs the analyzer already writes group-aware
+        advice when the finding is created (it knows each line's rule group),
+        so the stored suggestion is shown as-is in every mode. ``attribution``
+        is kept for signature stability.
         """
-        if attribution:
-            attr_data = conflict.get("_attribution")
-            if isinstance(attr_data, dict) and attr_data.get("cross_group"):
-                return self._cross_group_suggestion(conflict, attr_data)
         return conflict.get("suggestion", "")
 
-    def _cross_group_suggestion(self, conflict, attr_data) -> str:
-        """Build group-aware action text for a cross-group finding (Req 7.8).
-
-        Two cases, because the correct remedy differs:
-
-        * Cross-group SHADOWING (same rule-type; one group's rule genuinely
-          overrides another's because its group evaluates first): reordering the
-          GROUPS does change which rule wins, so advise ensuring the group that
-          must take effect is evaluated first (move it higher in the list), or
-          moving the rule between groups. This is today's text and is correct
-          for shadowing findings.
-        * Cross-group PROTOCOL LAYERING (inter-type: an IP-only / lower-level
-          rule is processed before an app-layer rule REGARDLESS of file or group
-          order): reordering the groups does NOT help, because Suricata's
-          processing order is determined by rule TYPE, not position. So for a
-          protocol-layering finding we must NOT advise a group move; instead
-          advise constraining the earlier-processed (higher-priority) rule so it
-          is no longer processed ahead of the app-layer rule. This mirrors the
-          intra-file ``file_order_suggestion`` fix, which likewise never advises
-          a (futile) reorder for inter-type findings.
-        """
-        refs = attr_data.get("refs", {}) if isinstance(attr_data, dict) else {}
-        upper_attr = (refs.get("upper_line") or refs.get("line1") or {}).get("attribution")
-        lower_attr = (refs.get("lower_line") or refs.get("line2") or {}).get("attribution")
-        upper_name = upper_attr.group_name if upper_attr is not None else "the earlier group"
-        lower_name = lower_attr.group_name if lower_attr is not None else "the later group"
-
-        # Protocol-layering findings are inter-type; a group reorder cannot
-        # change type-based processing order, so advise constraining the
-        # higher-priority (earlier-processed) rule instead.
-        if conflict.get("severity") == "protocol_layering":
-            return (
-                f"Reordering the rule groups will not change this (Suricata "
-                f"processes rules by type, not group or file position); "
-                f"constrain the higher-priority rule in {upper_name} (add flow "
-                f"keywords, tighten its scope, or use a port-bearing protocol so "
-                f"it is no longer processed as IP-only ahead of the rule in "
-                f"{lower_name}), or leave as-is if the pre-emption is intended."
-            )
-        return (
-            f"Ensure {lower_name} is evaluated before {upper_name} "
-            f"(move it higher in the list), or move the affected rule into an "
-            f"earlier group, so the intended rule takes effect."
-        )
+    def _line_ref_for_value(self, conflict, field_name, attribution):
+        """Line reference for a duplicate line field (e.g. ``to_server_line``),
+        resolved through whichever of ``line1``/``line2`` carries the same
+        value so it gets the same group attribution."""
+        value = conflict.get(field_name)
+        for alias in ("line1", "line2"):
+            if conflict.get(alias) == value:
+                return self._line_ref_for_field(conflict, alias, attribution)
+        return self._format_line_ref(value, None)
 
     def _format_policy_set_header_text(self, header) -> str:
         """Render the multi-group Policy_Set summary header (plain text).
@@ -4951,12 +5252,14 @@ class RuleAnalyzer:
             current_marker = " (current)" if group.get("is_current") else ""
             count = group.get("analyzable_rule_count", 0)
             lines += f"  {ordinal}. {name}{current_marker} \u2014 {count} rules\n"
-        home_net = header.get("home_net")
-        if home_net and header.get("home_net_differed"):
-            lines += f"Policy $HOME_NET: {home_net} (from the currently open file; used only for groups that don't define their own)\n"
-            lines += "Note: rule groups define $HOME_NET differently; each group was analyzed against its own value.\n"
-        elif home_net:
-            lines += f"Policy $HOME_NET: {home_net}\n"
+        for label, body in self._policy_set_home_net_lines(header):
+            lines += f"{label}{body}\n"
+        skipped = header.get("not_analyzed") or []
+        if skipped:
+            lines += ("Not analyzed (AWS still evaluates these groups in this order; "
+                      "findings don't account for their rules):\n")
+            for entry in skipped:
+                lines += f"  - {self._not_analyzed_text(entry)}\n"
         return lines
 
     def generate_analysis_report(self, conflicts: Dict[str, List[Dict]],
@@ -5145,7 +5448,7 @@ class RuleAnalyzer:
         
         # Packet-scope DROP/REJECT vs flow-scope PASS conflicts
         if conflicts.get('packet_drop_flow_pass'):
-            report += f"⚠️ PACKET/FLOW ACTION CONFLICTS (Suricata <8.0 behavior) ({len(conflicts['packet_drop_flow_pass'])})\n"
+            report += f"⚠️ PACKET/FLOW ACTION CONFLICTS ({len(conflicts['packet_drop_flow_pass'])})\n"
             report += f"-" * 30 + "\n"
             for i, issue in enumerate(conflicts['packet_drop_flow_pass'], 1):
                 report += f"{i}. {self._line_ref_for_field(issue, 'line1', attribution)} vs {self._line_ref_for_field(issue, 'line2', attribution)}\n"
@@ -5166,8 +5469,8 @@ class RuleAnalyzer:
                 for i, issue in enumerate([iss for iss in conflicts['asymmetric_flow'] if iss['severity'] == 'critical'], 1):
                     report += f"{i}. {self._line_ref_for_field(issue, 'line1', attribution)} vs {self._line_ref_for_field(issue, 'line2', attribution)}\n"
                     report += f"   Issue: {issue['issue']}\n"
-                    report += f"   To Server (Line {issue['to_server_line']}): {issue['to_server_action']}\n"
-                    report += f"   To Client (Line {issue['to_client_line']}): {issue['to_client_action']}\n"
+                    report += f"   To Server ({self._line_ref_for_value(issue, 'to_server_line', attribution)}): {issue['to_server_action']}\n"
+                    report += f"   To Client ({self._line_ref_for_value(issue, 'to_client_line', attribution)}): {issue['to_client_action']}\n"
                     report += f"   Rule Types: {issue['rule_type1']}, {issue['rule_type2']}\n"
                     report += f"   Action: {self._suggestion_text(issue, attribution)}\n\n"
             
@@ -5177,8 +5480,8 @@ class RuleAnalyzer:
                 for i, issue in enumerate([iss for iss in conflicts['asymmetric_flow'] if iss['severity'] == 'warning'], 1):
                     report += f"{i}. {self._line_ref_for_field(issue, 'line1', attribution)} vs {self._line_ref_for_field(issue, 'line2', attribution)}\n"
                     report += f"   Issue: {issue['issue']}\n"
-                    report += f"   To Server (Line {issue['to_server_line']}): {issue['to_server_action']}\n"
-                    report += f"   To Client (Line {issue['to_client_line']}): {issue['to_client_action']}\n"
+                    report += f"   To Server ({self._line_ref_for_value(issue, 'to_server_line', attribution)}): {issue['to_server_action']}\n"
+                    report += f"   To Client ({self._line_ref_for_value(issue, 'to_client_line', attribution)}): {issue['to_client_action']}\n"
                     report += f"   Rule Types: {issue['rule_type1']}, {issue['rule_type2']}\n"
                     report += f"   Action: {self._suggestion_text(issue, attribution)}\n\n"
         
@@ -5244,6 +5547,56 @@ class RuleAnalyzer:
         
         return report
     
+    @staticmethod
+    def _not_analyzed_text(entry) -> str:
+        """'name (priority N): reason' for one not-analyzed group entry."""
+        name = entry.get("name", "")
+        priority = entry.get("priority")
+        reason = entry.get("reason", "")
+        where = f" (priority {priority})" if priority is not None else ""
+        return f"{name}{where}: {reason}"
+
+    @staticmethod
+    def _policy_set_home_net_lines(header):
+        """(label, text) lines describing the policy-level $HOME_NET.
+
+        ``home_net_source`` None is the offline Review Rule Groups path (the
+        open file stands in for the policy level; wording unchanged). The live
+        Review Firewall Policy path names where the value came from: the
+        policy, the AWS default (firewall VPC CIDR), or neither.
+        """
+        out = []
+        home_net = header.get("home_net")
+        source = header.get("home_net_source")
+        detail = header.get("home_net_detail")
+        differed = header.get("home_net_differed")
+        if source is None:
+            if home_net and differed:
+                out.append(("Policy $HOME_NET: ", f"{home_net} (from the currently open file; used only for groups that don't define their own)"))
+                out.append(("Note: ", "rule groups define $HOME_NET differently; each group was analyzed against its own value. "
+                            "Groups that don't define their own $EXTERNAL_NET use the open file's $EXTERNAL_NET."))
+            elif home_net:
+                out.append(("Policy $HOME_NET: ", f"{home_net}"))
+            return out
+        if source == "policy" and home_net:
+            out.append(("Policy $HOME_NET: ", f"{home_net} (policy level; used for rule groups that don't define their own)"))
+        elif source == "vpc_default" and home_net:
+            fw = f" of firewall(s) {detail}" if detail else ""
+            out.append(("Policy $HOME_NET: ", f"{home_net} (not set in the policy; AWS default: the VPC CIDR{fw})"))
+        else:
+            why = f" ({detail})" if detail else ""
+            out.append(("Policy $HOME_NET: ", "not set in the policy, and the AWS default (the firewall VPC CIDR) "
+                        f"could not be determined{why}. Rules in groups that don't define their own "
+                        "$HOME_NET are analyzed with it unknown."))
+        overrides = header.get("group_home_nets") or []
+        if overrides:
+            out.append(("Rule groups with their own $HOME_NET: ",
+                        "; ".join(f"{name} ({value})" for name, value in overrides)))
+        if home_net:
+            out.append(("Note: ", "rule groups that don't define their own $EXTERNAL_NET use the negation of the "
+                        "policy $HOME_NET, even when they define their own $HOME_NET (as AWS Network Firewall does)."))
+        return out
+
     def _format_policy_set_header_html(self, header) -> str:
         """Render the multi-group Policy_Set summary header (HTML meta block).
 
@@ -5258,12 +5611,21 @@ class RuleAnalyzer:
             current_marker = " (current)" if group.get("is_current") else ""
             count = group.get("analyzable_rule_count", 0)
             html += f"&nbsp;&nbsp;{ordinal}. {name}{current_marker} \u2014 {count} rules<br>"
-        home_net = header.get("home_net")
-        if home_net and header.get("home_net_differed"):
-            html += f"<strong>Policy $HOME_NET:</strong> {home_net} (from the currently open file; used only for groups that don't define their own)<br>"
-            html += "<em>Note: rule groups define $HOME_NET differently; each group was analyzed against its own value.</em>"
-        elif home_net:
-            html += f"<strong>Policy $HOME_NET:</strong> {home_net}"
+        parts = []
+        for label, body in self._policy_set_home_net_lines(header):
+            if label.startswith("Note:"):
+                parts.append("<em>{0}</em>".format(html_module.escape(label + body, quote=False)))
+            else:
+                parts.append("<strong>{0}</strong> {1}".format(
+                    html_module.escape(label.rstrip(), quote=False), html_module.escape(body, quote=False)))
+        skipped = header.get("not_analyzed") or []
+        if skipped:
+            parts.append("<strong>Not analyzed</strong> (AWS still evaluates these groups in "
+                         "this order; findings don't account for their rules):")
+            for entry in skipped:
+                parts.append("&nbsp;&nbsp;- " + html_module.escape(
+                    self._not_analyzed_text(entry), quote=False))
+        html += "<br>".join(parts)
         return html
 
     def _export_rule_text(self, rule):
@@ -5469,7 +5831,7 @@ class RuleAnalyzer:
             
             # Packet-scope DROP/REJECT vs flow-scope PASS conflicts
             if conflicts.get('packet_drop_flow_pass'):
-                html += f'<h2 class="warning">⚠️ PACKET/FLOW ACTION CONFLICTS (Suricata &lt;8.0) ({len(conflicts["packet_drop_flow_pass"])})</h2>'
+                html += f'<h2 class="warning">⚠️ PACKET/FLOW ACTION CONFLICTS ({len(conflicts["packet_drop_flow_pass"])})</h2>'
                 for i, issue in enumerate(conflicts['packet_drop_flow_pass'], 1):
                     html += f'<div class="conflict conflict-warning">'
                     html += f'<strong>{i}. {self._line_ref_for_field(issue, "line1", attribution)} vs {self._line_ref_for_field(issue, "line2", attribution)}</strong><br>'
@@ -5490,8 +5852,8 @@ class RuleAnalyzer:
                         html += f'<div class="conflict conflict-critical">'
                         html += f'<strong>{i}. {self._line_ref_for_field(issue, "line1", attribution)} vs {self._line_ref_for_field(issue, "line2", attribution)}</strong><br>'
                         html += f'<strong>Issue:</strong> {issue["issue"]}<br>'
-                        html += f'<strong>To Server (Line {issue["to_server_line"]}):</strong> {issue["to_server_action"]}<br>'
-                        html += f'<strong>To Client (Line {issue["to_client_line"]}):</strong> {issue["to_client_action"]}<br>'
+                        html += f'<strong>To Server ({self._line_ref_for_value(issue, 'to_server_line', attribution)}):</strong> {issue["to_server_action"]}<br>'
+                        html += f'<strong>To Client ({self._line_ref_for_value(issue, 'to_client_line', attribution)}):</strong> {issue["to_client_action"]}<br>'
                         html += f'<strong>Rule Types:</strong> {issue["rule_type1"]}, {issue["rule_type2"]}<br>'
                         html += f'<strong>Action:</strong> {self._suggestion_text(issue, attribution)}<br>'
                         html += '</div>'
@@ -5502,8 +5864,8 @@ class RuleAnalyzer:
                         html += f'<div class="conflict conflict-warning">'
                         html += f'<strong>{i}. {self._line_ref_for_field(issue, "line1", attribution)} vs {self._line_ref_for_field(issue, "line2", attribution)}</strong><br>'
                         html += f'<strong>Issue:</strong> {issue["issue"]}<br>'
-                        html += f'<strong>To Server (Line {issue["to_server_line"]}):</strong> {issue["to_server_action"]}<br>'
-                        html += f'<strong>To Client (Line {issue["to_client_line"]}):</strong> {issue["to_client_action"]}<br>'
+                        html += f'<strong>To Server ({self._line_ref_for_value(issue, 'to_server_line', attribution)}):</strong> {issue["to_server_action"]}<br>'
+                        html += f'<strong>To Client ({self._line_ref_for_value(issue, 'to_client_line', attribution)}):</strong> {issue["to_client_action"]}<br>'
                         html += f'<strong>Rule Types:</strong> {issue["rule_type1"]}, {issue["rule_type2"]}<br>'
                         html += f'<strong>Action:</strong> {self._suggestion_text(issue, attribution)}<br>'
                         html += '</div>'

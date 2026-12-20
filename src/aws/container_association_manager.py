@@ -25,6 +25,7 @@ from tkinter import ttk, messagebox
 from src.core.aws_regions import AWS_COMMERCIAL_REGIONS
 from src.core.constants import arn_account
 from src.aws import container_association_api as api
+from src.aws.container_association_groups_editor import GroupsEditor
 
 # Optional boto3 import with graceful degradation (mirrors other AWS modules)
 HAS_BOTO3 = False
@@ -60,6 +61,12 @@ class ContainerAssociationManager:
         self._welcome_shown = False        # session-only; never persisted (R2)
         self._account_id = None            # cached caller account for ownership
         self._landing = None               # the Landing (Container Associations) window
+        # Whether the installed SDK knows container-association filter groups.
+        # Resolved at run time on each load (supports_filter_groups); None until
+        # the first load, treated as "not supported" (fail safe).
+        self._groups_sdk = None
+        self._status_default = ""          # landing status text (count) restored after a reason
+        self._status_showing_reason = False
         self._dark = _detect_dark_mode()
 
         # Color palette (dark/light) for status and greyed rows.
@@ -284,6 +291,10 @@ class ContainerAssociationManager:
         self._btn_edit = ttk.Button(button_frame, text="Edit", state='disabled',
                                     command=self._on_edit)
         self._btn_edit.pack(side=tk.RIGHT, padx=(0, 8))
+        # Reason tooltip for a blocked association (text set on selection; an
+        # empty text shows nothing). The same reason goes to the status line,
+        # because a tooltip on a disabled button may not appear.
+        self._edit_tip = _Tooltip(self._btn_edit, "")
         ttk.Button(button_frame, text="Close", command=dialog.destroy).pack(side=tk.RIGHT, padx=(0, 8))
 
         # --- Top controls: Region, Refresh, "?" ---
@@ -305,9 +316,17 @@ class ContainerAssociationManager:
         ttk.Button(controls, text="?", width=3,
                    command=lambda: self._show_welcome(standalone=True)).pack(side=tk.LEFT, padx=(8, 0))
 
+        # --- Old-SDK notice (shown by _load_associations only when the SDK
+        # cannot read filter groups; packed just above the table) ---
+        self._sdk_notice = ttk.Label(
+            dialog, text=self._old_sdk_notice_text(), foreground=self._c_grey,
+            wraplength=800, justify=tk.LEFT)
+        self._sdk_notice_shown = False
+
         # --- Table ---
         tree_container = ttk.Frame(dialog)
         tree_container.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=15, pady=(0, 8))
+        self._tree_container = tree_container
 
         columns = ("Type", "Name", "Status", "SharedWith")
         self._tree = ttk.Treeview(tree_container, columns=columns, show="headings", selectmode="browse")
@@ -364,6 +383,45 @@ class ContainerAssociationManager:
         except tk.TclError:
             pass
 
+    @staticmethod
+    def _old_sdk_notice_text():
+        """Landing notice for an SDK that cannot read filter groups (Requirement 9.4)."""
+        return (f"Your AWS SDK is older than botocore {api.MIN_BOTOCORE_FILTER_GROUPS}. "
+                "Filter groups cannot be created, and associations that use filter "
+                "groups cannot be edited here. Plain-filter associations can still be "
+                "edited. Update with: pip install --upgrade boto3 botocore")
+
+    def _update_sdk_notice(self):
+        """Show the old-SDK notice above the table only when the SDK lacks groups."""
+        show = (self._groups_sdk is False)
+        try:
+            if show and not self._sdk_notice_shown:
+                self._sdk_notice.pack(side=tk.TOP, fill=tk.X, padx=15, pady=(0, 8),
+                                      before=self._tree_container)
+                self._sdk_notice_shown = True
+            elif not show and self._sdk_notice_shown:
+                self._sdk_notice.pack_forget()
+                self._sdk_notice_shown = False
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _set_status_default(self, text):
+        """Set the landing status line's normal text (the association count)."""
+        self._status_default = text
+        self._status_showing_reason = False
+        try:
+            self._status_label.config(text=text)
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _show_status_reason(self, reason):
+        """Show a blocked association's reason in the landing status line."""
+        self._status_showing_reason = True
+        try:
+            self._status_label.config(text=reason)
+        except (tk.TclError, AttributeError):
+            pass
+
     def _on_region_change(self, event=None):
         """Handle Region change: reset clients/account and reload."""
         if self._busy:
@@ -412,6 +470,11 @@ class ContainerAssociationManager:
                 "Then reopen this feature.")
             return
 
+        # Filter groups need a newer SDK (botocore 1.45.0+). Without it the
+        # Manager still works; only the group-dependent parts degrade.
+        self._groups_sdk = api.supports_filter_groups(nfw)
+        self._update_sdk_notice()
+
         try:
             associations = api.list_container_associations(nfw)
         except NoCredentialsError:
@@ -446,15 +509,19 @@ class ContainerAssociationManager:
         # DescribeContainerAssociation. Describe each association (best-effort:
         # a shared-in association we lack describe permission on still shows its
         # name/ARN row).
+        # The raw-response check (describe_with_raw) runs on the same call and
+        # decides per association whether Edit is safe (blocked_reason).
         for a in associations:
             arn = a.get('arn', '')
             try:
-                detail = api.describe_container_association_normalized(nfw, arn)
+                detail = api.describe_with_raw(nfw, arn)
                 a['type'] = detail.get('type', '')
                 a['status'] = detail.get('status', '')
+                a['blocked_reason'] = detail.get('blocked_reason')
             except Exception:
                 a['type'] = ''
                 a['status'] = ''
+                a['blocked_reason'] = None
 
         # Enrich with shared-with (RAM) — all-or-nothing gating (R12).
         shared_map = {}
@@ -501,6 +568,7 @@ class ContainerAssociationManager:
             self._rows[item] = {
                 'arn': arn, 'name': name, 'type': ctype, 'status': status,
                 'owned': owned, 'shared_with': shared_map.get(arn, []) if self._ram_available else None,
+                'blocked_reason': a.get('blocked_reason'),
             }
 
         # Remember existing names for the create-time collision warning (R7a.2).
@@ -508,11 +576,11 @@ class ContainerAssociationManager:
 
         count = len(associations)
         if count == 0:
-            self._status_label.config(
-                text=f"No container associations in {self.region}. "
-                     f"Use \u201cAdd ECS/EKS association\u201d to create one.")
+            self._set_status_default(
+                f"No container associations in {self.region}. "
+                f"Use \u201cAdd ECS/EKS association\u201d to create one.")
         else:
-            self._status_label.config(text=f"{count} association(s) in {self.region}.")
+            self._set_status_default(f"{count} association(s) in {self.region}.")
         self._update_action_buttons()
 
     def _selected_row(self):
@@ -526,22 +594,47 @@ class ContainerAssociationManager:
         self._update_action_buttons()
 
     def _update_action_buttons(self):
-        """Enable Edit/Delete only for a selected owned association (R4.7, R4.8)."""
+        """Enable Edit/Delete only for a selected owned association (R4.7, R4.8).
+
+        Edit is also disabled for a blocked association (one that cannot be
+        edited safely, see describe_with_raw); its reason goes to the Edit
+        tooltip and the status line. Delete is unaffected.
+        """
         row = self._selected_row()
         can_manage = bool(row and row.get('owned'))
-        state = 'normal' if can_manage else 'disabled'
+        reason = row.get('blocked_reason') if (row and can_manage) else None
         try:
-            self._btn_edit.configure(state=state)
-            self._btn_delete.configure(state=state)
-        except tk.TclError:
+            self._btn_edit.configure(state=('normal' if can_manage and not reason else 'disabled'))
+            self._btn_delete.configure(state=('normal' if can_manage else 'disabled'))
+        except (tk.TclError, AttributeError):
             pass
+        tip = getattr(self, '_edit_tip', None)
+        if tip is not None:
+            tip.text = reason or ""
+        if reason:
+            self._show_status_reason(reason)
+        elif self._status_showing_reason:
+            self._set_status_default(self._status_default)
+
+    def _blocked_reason_for(self, row):
+        """The reason an owned row cannot be edited, or None."""
+        if row and row.get('owned'):
+            return row.get('blocked_reason')
+        return None
 
     def _on_tree_double_click(self, event=None):
-        """Double-click: owned -> Edit; not-owned -> read-only External detail (R4.8, R4.9)."""
+        """Double-click: owned -> Edit; not-owned -> read-only External detail (R4.8, R4.9).
+
+        A blocked association does not open; its reason is shown in the status line.
+        """
         row = self._selected_row()
         if not row:
             return
         if row.get('owned'):
+            reason = self._blocked_reason_for(row)
+            if reason:
+                self._show_status_reason(reason)
+                return
             self._open_edit(row)
         else:
             self._open_external_detail(row)
@@ -549,6 +642,10 @@ class ContainerAssociationManager:
     def _on_edit(self):
         row = self._selected_row()
         if row and row.get('owned'):
+            reason = self._blocked_reason_for(row)
+            if reason:
+                self._show_status_reason(reason)
+                return
             self._open_edit(row)
 
     def _on_delete(self):
@@ -564,31 +661,52 @@ class ContainerAssociationManager:
         state = {
             'mode': 'create', 'type': container_type, 'region': self.region,
             'name': '', 'arn': None, 'update_token': None, 'description': '',
-            'monitoring': [{'cluster_arn': '', 'cluster_name': '', 'filters': []}],
+            'monitoring': [{'cluster_arn': '', 'cluster_name': '', 'mode': 'simple',
+                            'filters': [], 'groups': []}],
             'tags': {}, 'share': {'enabled': False, 'account_id': ''},
+            'blocked_reason': None,
         }
         _AssociationForm(self, state).show()
 
     def _open_edit(self, row):
-        """Open the Edit window for an owned association (loads current state)."""
+        """Open the Edit window for an owned association (loads current state).
+
+        Re-runs the raw-response check; if the association has become unsafe to
+        edit (for example it now uses filter groups this SDK cannot read), the
+        window does not open and the reason is shown in the status line.
+        """
         arn = row['arn']
         try:
             nfw = self._client('network-firewall')
-            detail = api.describe_container_association_normalized(nfw, arn)
+            detail = api.describe_with_raw(nfw, arn)
         except Exception as e:
             messagebox.showerror("Error",
                                  f"Could not load the association details:\n\n{str(e)}")
             return
 
+        reason = detail.get('blocked_reason')
+        if reason:
+            row['blocked_reason'] = reason
+            self._update_action_buttons()
+            self._show_status_reason(reason)
+            return
+
         monitoring = []
         for cfg in detail.get('monitoring', []):
             cluster_arn = cfg.get('cluster_arn', '')
+            mode = 'groups' if cfg.get('mode') == 'groups' else 'simple'
             filters = [{'key': f.get('key', ''), 'value': f.get('value', ''),
                         'source': 'existing'}
                        for f in cfg.get('filters', [])]
+            groups = [{'filters': [{'key': f.get('key', ''), 'value': f.get('value', ''),
+                                    'negated': bool(f.get('negated'))}
+                                   for f in (g.get('filters') or [])]}
+                      for g in (cfg.get('groups') or [])]
             monitoring.append({'cluster_arn': cluster_arn,
                                'cluster_name': cluster_arn.split('/')[-1] if cluster_arn else '',
-                               'filters': filters})
+                               'mode': mode,
+                               'filters': filters if mode == 'simple' else [],
+                               'groups': groups if mode == 'groups' else []})
 
         # Determine current sharing state from the row's shared_with principals.
         principals = row.get('shared_with') or []
@@ -601,9 +719,11 @@ class ContainerAssociationManager:
             'update_token': detail.get('update_token', ''),
             'status': detail.get('status') or row.get('status', ''),
             'description': detail.get('description', ''),
-            'monitoring': monitoring or [{'cluster_arn': '', 'cluster_name': '', 'filters': []}],
+            'monitoring': monitoring or [{'cluster_arn': '', 'cluster_name': '', 'mode': 'simple',
+                                          'filters': [], 'groups': []}],
             'tags': dict(detail.get('tags', {})),
             'share': share,
+            'blocked_reason': detail.get('blocked_reason'),
         }
         # Snapshot for the edit diff (deep-ish copy of mutable parts).
         import copy
@@ -623,7 +743,7 @@ class ContainerAssociationManager:
         details = None
         try:
             nfw = self._client('network-firewall')
-            details = api.describe_container_association_normalized(nfw, arn)
+            details = api.describe_with_raw(nfw, arn)
         except Exception:
             details = None
 
@@ -674,7 +794,10 @@ class ContainerAssociationManager:
             cfg_frame = ttk.LabelFrame(body, text="Monitoring configurations")
             cfg_frame.pack(fill=tk.BOTH, expand=True, pady=(4, 8))
             txt = tk.Text(cfg_frame, wrap=tk.WORD, height=9, font=("Consolas", 9))
-            txt.insert(tk.END, "\n".join(api.format_monitoring_lines(details['monitoring'])))
+            # A blocked association (e.g. filter groups this SDK cannot read) is
+            # never shown as "no filters": its filters are reported as not shown.
+            txt.insert(tk.END, "\n".join(api.format_monitoring_lines(
+                details['monitoring'], hide_filters=bool(details.get('blocked_reason')))))
             txt.config(state=tk.DISABLED)
             txt.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
             txt.bind("<Control-c>", lambda e: self._copy_text_selection(txt))
@@ -793,6 +916,11 @@ class ContainerAssociationManager:
                 self._safe_destroy(form_dialog)
                 self._show_create_success(state, arn, status, sharing_error=sharing_error)
             else:
+                # Never update an association that could not be verified as
+                # safe to edit (its filter groups could be erased). The Edit
+                # action is already disabled for it; this is a second check.
+                if state.get('blocked_reason'):
+                    raise ValueError(state['blocked_reason'])
                 params = api.build_update_request(state, state['update_token'])
                 api.update_container_association(nfw, params)
                 partial.append("association updated")
@@ -1224,6 +1352,8 @@ class _AssociationForm:
                 canvas.yview_scroll(3, "units")
             else:
                 canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        # Kept so nested widgets (the filter-groups editor) can scroll the form.
+        self._wheel = _on_wheel
         canvas.bind("<Enter>", lambda e: (canvas.bind_all("<MouseWheel>", _on_wheel),
                                           canvas.bind_all("<Button-4>", _on_wheel),
                                           canvas.bind_all("<Button-5>", _on_wheel)))
@@ -1288,8 +1418,11 @@ class _AssociationForm:
                                        command=self._add_config)
         self._add_cfg_btn.pack(anchor=tk.W, padx=8, pady=(0, 4))
         ttk.Label(self._mon_frame,
-                  text="Configurations are independent (OR across configurations).",
-                  foreground=self.m._c_grey).pack(anchor=tk.W, padx=8, pady=(0, 8))
+                  text="Configurations are independent (OR across configurations). "
+                       "Groups inside one configuration also give OR, with fewer "
+                       "configurations.",
+                  foreground=self.m._c_grey, wraplength=600, justify=tk.LEFT).pack(
+            anchor=tk.W, padx=8, pady=(0, 8))
 
         for cfg in self.state['monitoring']:
             self._render_config_card(cfg)
@@ -1353,7 +1486,9 @@ class _AssociationForm:
 
     # -- monitoring config cards --------------------------------------
     def _add_config(self):
-        cfg = {'cluster_arn': '', 'cluster_name': '', 'filters': []}
+        # A new configuration starts in Simple mode (Requirement 3.1).
+        cfg = {'cluster_arn': '', 'cluster_name': '', 'mode': 'simple',
+               'filters': [], 'groups': []}
         self.state['monitoring'].append(cfg)
         self._render_config_card(cfg)
         self._update_add_config_state()
@@ -1396,6 +1531,32 @@ class _AssociationForm:
                               foreground=self.m._c_grey, wraplength=560, justify=tk.LEFT)
         arn_label.pack(anchor=tk.W, padx=8)
 
+        # Filter mode (Requirement 3.1): Simple (plain list, all must match) or
+        # Groups (OR across groups, AND inside a group, optional NOT). A state
+        # without a mode is simple. Groups needs botocore 1.45.0+; on an older
+        # SDK the choice is greyed out and labeled (Requirement 9.4).
+        if cfg.get('mode') != 'groups':
+            cfg['mode'] = 'simple'
+        mode_var = tk.StringVar(value=cfg['mode'])
+        mode_row = ttk.Frame(body)
+        mode_row.pack(fill=tk.X, padx=8, pady=(4, 0))
+        ttk.Label(mode_row, text="Filter mode:").grid(row=0, column=0, sticky=tk.NW, padx=(0, 6))
+        ttk.Radiobutton(mode_row, text="Simple \u2014 every filter must match",
+                        value='simple', variable=mode_var,
+                        command=lambda: self._switch_mode(bundle, 'simple')).grid(
+            row=0, column=1, sticky=tk.W)
+        groups_text = "Groups \u2014 a container matches if any group matches"
+        groups_ok = bool(getattr(self.m, '_groups_sdk', False))
+        if not groups_ok:
+            groups_text += (f"  (requires botocore {api.MIN_BOTOCORE_FILTER_GROUPS} "
+                            f"or newer)")
+        groups_rb = ttk.Radiobutton(mode_row, text=groups_text, value='groups',
+                                    variable=mode_var,
+                                    command=lambda: self._switch_mode(bundle, 'groups'))
+        groups_rb.grid(row=1, column=1, sticky=tk.W)
+        if not groups_ok:
+            groups_rb.configure(state='disabled')
+
         # Populate the dropdown lazily on first drop-down open (clusters are
         # returned sorted by name).
         def load_dropdown(event=None):
@@ -1416,7 +1577,8 @@ class _AssociationForm:
                   'filt_frame': filt_frame, 'filter_rows': [],
                   'discovered_tree': None, 'checked_items': set(),
                   'summary_label': summary_label, 'toggle_btn': toggle_btn,
-                  'collapsed': False}
+                  'collapsed': False, 'mode_var': mode_var, 'groups_rb': groups_rb,
+                  'groups_editor': None}
         self._config_widgets.append(bundle)
 
         # If this card already has a cluster (edit flow, or reselect), run ECS
@@ -1455,6 +1617,10 @@ class _AssociationForm:
         """One-line summary shown when a config is collapsed: cluster + selected filters."""
         cfg = bundle['cfg']
         cluster = cfg.get('cluster_name') or (cfg.get('cluster_arn', '').split('/')[-1]) or '(no cluster)'
+        if cfg.get('mode') == 'groups':
+            editor = bundle.get('groups_editor')
+            groups = editor.get_groups() if editor is not None else (cfg.get('groups') or [])
+            return api.groups_summary_text(cluster, groups)
         selected = self._selected_filters(bundle)
         if not selected:
             return f"{cluster} \u2014 no attribute filters"
@@ -1489,6 +1655,8 @@ class _AssociationForm:
         self._rebuild_cards()
 
     def _rebuild_cards(self):
+        # Keep what was typed in groups-mode cards; they are re-rendered from cfg.
+        self._capture_groups()
         for child in self._cards_container.winfo_children():
             child.destroy()
         self._config_widgets = []
@@ -1572,13 +1740,65 @@ class _AssociationForm:
             cfg['_discovery_ok'] = False
         cfg['_discovered'] = attrs
 
+    def _capture_groups(self, bundle=None):
+        """Copy the groups typed in groups-mode cards back into their cfg."""
+        bundles = [bundle] if bundle is not None else list(self._config_widgets)
+        for b in bundles:
+            editor = b.get('groups_editor')
+            if editor is not None and b['cfg'].get('mode') == 'groups':
+                try:
+                    b['cfg']['groups'] = editor.get_groups()
+                except tk.TclError:
+                    pass
+
+    def _switch_mode(self, bundle, new_mode):
+        """Move a configuration between Simple and Groups mode (Requirement 4).
+
+        Simple -> Groups: the current filters (discovered ticks and custom rows)
+        become Group 1. Groups -> Simple: allowed only for no groups or one group
+        without NOT; otherwise the card stays in Groups mode and a message says
+        what to remove first. Nothing typed is dropped silently.
+        """
+        cfg = bundle['cfg']
+        old_mode = 'groups' if cfg.get('mode') == 'groups' else 'simple'
+        if new_mode == old_mode:
+            return
+        if new_mode == 'groups':
+            if not getattr(self.m, '_groups_sdk', False):
+                bundle['mode_var'].set('simple')
+                return
+            cfg['groups'] = api.simple_filters_to_groups(self._selected_filters(bundle))
+            cfg['filters'] = []
+            cfg['mode'] = 'groups'
+        else:
+            editor = bundle.get('groups_editor')
+            groups = editor.get_groups() if editor is not None else (cfg.get('groups') or [])
+            ok, reason = api.can_convert_groups_to_simple(groups)
+            if not ok:
+                bundle['mode_var'].set('groups')
+                messagebox.showinfo("Cannot switch to Simple mode", reason, parent=self.dialog)
+                return
+            cfg['filters'] = [dict(f, source='custom')
+                              for f in api.groups_to_simple_filters(groups)]
+            cfg['groups'] = []
+            cfg['mode'] = 'simple'
+        self._render_filters(bundle)
+
     def _render_filters(self, bundle):
         """(Re)render the attribute-filter area for one configuration card."""
+        cfg = bundle['cfg']
+        if cfg.get('mode') == 'groups':
+            # Keep the groups typed so far (e.g. when the cluster changes).
+            self._capture_groups(bundle)
         frame = bundle['filt_frame']
         for child in frame.winfo_children():
             child.destroy()
         bundle['filter_rows'] = []
-        cfg = bundle['cfg']
+        bundle['groups_editor'] = None
+        bundle['discovered_tree'] = None
+        if cfg.get('mode') == 'groups':
+            self._render_groups(bundle)
+            return
 
         ttk.Label(frame, text="Attribute filters  (all must match \u2014 AND):",
                   font=("TkDefaultFont", 9, "bold")).pack(anchor=tk.W)
@@ -1632,15 +1852,131 @@ class _AssociationForm:
         ttk.Button(frame, text="+ Add filter",
                    command=lambda: self._add_filter_row(bundle)).pack(anchor=tk.W, pady=(4, 0))
 
+    def _render_groups(self, bundle):
+        """Render the groups-mode filter area (design mockups 3 and 4).
+
+        ECS: the discovered attributes stay available; a selector chooses the
+        group that ticking adds to (Group 1 by default), and changing it
+        refreshes the ticks. EKS: no discovery, as in Simple mode.
+        """
+        frame = bundle['filt_frame']
+        cfg = bundle['cfg']
+        ttk.Label(frame,
+                  text="Filter groups  (a container matches if ANY group matches \u2014 OR; "
+                       "inside a group ALL filters must match \u2014 AND):",
+                  font=("TkDefaultFont", 9, "bold"), wraplength=600,
+                  justify=tk.LEFT).pack(anchor=tk.W)
+
+        discovered_pairs = []
+        if self.state['type'] == 'ECS':
+            seen = set()
+            for attr in cfg.get('_discovered', []):
+                pair = (attr['key'], attr['value'])
+                if pair not in seen:
+                    seen.add(pair)
+                    discovered_pairs.append(pair)
+
+        target_var = tk.StringVar(value="Group 1")
+        target_combo = None
+        if discovered_pairs:
+            sel_row = ttk.Frame(frame)
+            sel_row.pack(fill=tk.X, pady=(4, 2))
+            ttk.Label(sel_row, text="Discovered attributes go to:").pack(side=tk.LEFT)
+            target_combo = ttk.Combobox(sel_row, textvariable=target_var, width=10,
+                                        state="readonly")
+            target_combo.pack(side=tk.LEFT, padx=(6, 0))
+            ttk.Label(frame,
+                      text="Discovered from container instances currently registered in this "
+                           "cluster (tick to add to the chosen group, not negated).",
+                      foreground=self.m._c_grey, wraplength=560, justify=tk.LEFT).pack(
+                anchor=tk.W, pady=(0, 2))
+
+        editor_holder = {}
+
+        def on_toggle(pair):
+            editor = editor_holder.get('editor')
+            if editor is None:
+                return None
+            result = editor.toggle_filter(pair[0], pair[1])
+            if result is None:
+                messagebox.showinfo(
+                    "Group is full",
+                    f"{target_var.get()} already has {api.MAX_FILTERS_PER_GROUP} filters.",
+                    parent=self.dialog)
+            return result
+
+        if discovered_pairs:
+            self._build_discovered_tree(frame, bundle, discovered_pairs, set(),
+                                        on_toggle=on_toggle)
+
+        def refresh():
+            editor = editor_holder.get('editor')
+            if editor is None:
+                return
+            if target_combo is not None:
+                names = [f"Group {i}" for i in range(1, editor.group_count() + 1)]
+                try:
+                    target_combo.configure(values=names)
+                    target_var.set(names[editor.target] if names else "Group 1")
+                except tk.TclError:
+                    pass
+            self._refresh_discovered_ticks(bundle, editor.target_pairs())
+
+        def on_target(event=None):
+            editor = editor_holder.get('editor')
+            if editor is None:
+                return
+            try:
+                index = int(target_var.get().split()[-1]) - 1
+            except (ValueError, IndexError):
+                index = 0
+            editor.set_target(index)
+            refresh()
+        if target_combo is not None:
+            target_combo.bind("<<ComboboxSelected>>", on_target)
+
+        editor = GroupsEditor(frame, cfg,
+                              {'grey': self.m._c_grey, 'warn': self.m._c_warn},
+                              _Tooltip, on_change=refresh,
+                              wheel=getattr(self, '_wheel', None))
+        editor.pack(fill=tk.X, pady=(6, 0))
+        editor_holder['editor'] = editor
+        bundle['groups_editor'] = editor
+        refresh()
+
+        if self.state['type'] != 'ECS':
+            ttk.Label(frame,
+                      text="\u24d8 These keys/values are not verified against the cluster. "
+                           "A key or value that doesn't exist matches no containers.",
+                      foreground=self.m._c_warn, wraplength=560, justify=tk.LEFT).pack(
+                anchor=tk.W, pady=(4, 0))
+
+    def _refresh_discovered_ticks(self, bundle, pairs):
+        """Set the discovered tree's tick glyphs to the given (key, value) pairs."""
+        tree = bundle.get('discovered_tree')
+        if tree is None:
+            return
+        try:
+            for item in tree.get_children():
+                pair = (tree.set(item, "key"), tree.set(item, "value"))
+                tree.set(item, "check", self._CHECKED if pair in pairs else self._UNCHECKED)
+        except tk.TclError:
+            pass
+
     _CHECKED = "\u2611"    # ☑
     _UNCHECKED = "\u2610"  # ☐
 
-    def _build_discovered_tree(self, frame, bundle, discovered_pairs, saved_pairs):
+    def _build_discovered_tree(self, frame, bundle, discovered_pairs, saved_pairs,
+                               on_toggle=None):
         """Render discovered attributes in a resizable Treeview with a tick column.
 
         Columns: a narrow checkbox-glyph column (click to toggle), then resizable
         Key and Value columns with a horizontal scrollbar so long keys are fully
         readable by stretching. Ticking is tracked in bundle['checked_items'].
+
+        on_toggle: groups mode only. Called with the (key, value) pair instead
+        of updating bundle['checked_items']; it returns True (now ticked),
+        False (now unticked) or None (unchanged), and the glyph follows it.
         """
         container = ttk.Frame(frame)
         container.pack(fill=tk.X, pady=(0, 4))
@@ -1683,6 +2019,14 @@ class _AssociationForm:
             if not item:
                 return
             pair = (tree.set(item, "key"), tree.set(item, "value"))
+            if on_toggle is not None:
+                result = on_toggle(pair)
+                if result is not None:
+                    try:
+                        tree.set(item, "check", self._CHECKED if result else self._UNCHECKED)
+                    except tk.TclError:
+                        pass
+                return
             if pair in checked:
                 checked.discard(pair)
                 tree.set(item, "check", self._UNCHECKED)
@@ -1770,9 +2114,17 @@ class _AssociationForm:
 
         # Monitoring configs + filters. Discovered ticks come from the Treeview
         # checked set; custom rows come from the free-form entries.
+        # Groups mode reads the groups editor; only the list that matches the
+        # mode is kept (the builders ignore the other one anyway).
         for bundle in self._config_widgets:
             cfg = bundle['cfg']
-            cfg['filters'] = self._selected_filters(bundle)
+            if cfg.get('mode') == 'groups' and bundle.get('groups_editor') is not None:
+                cfg['groups'] = bundle['groups_editor'].get_groups()
+                cfg['filters'] = []
+            else:
+                cfg['mode'] = 'simple'
+                cfg['filters'] = self._selected_filters(bundle)
+                cfg['groups'] = []
             # Fargate signal for preflight: discovery ran successfully AND found
             # zero attributes => the cluster has no registered EC2 container
             # instances right now, so any attribute filter matches nothing.
@@ -1825,7 +2177,9 @@ class _Tooltip:
         widget.bind("<Leave>", self._hide)
 
     def _show(self, _event=None):
-        if self._tip is not None:
+        # An empty text shows nothing (used for the Edit button's reason tip,
+        # whose text is set only while a blocked association is selected).
+        if self._tip is not None or not self.text:
             return
         try:
             x = self.widget.winfo_rootx() + 20

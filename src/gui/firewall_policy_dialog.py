@@ -59,6 +59,7 @@ from src.analysis.policy_facts import (
     FORMAT_UNKNOWN,
     PolicyFacts,
 )
+from src.analysis.policy_facts import not_analyzed_refs
 from src.analysis.policy_models import PolicySet, RuleGroupSource
 from src.gui.policy_findings_render import (
     _default_actions_display,
@@ -612,9 +613,11 @@ class FirewallPolicyDialog:
         """Fetch each customer group, then apply the load-error + format gates.
 
         Shows responsive progress feedback. The load-error gate runs first
-        (offering Retry / Analyze loaded groups only / Cancel); the Suricata-
-        format gate runs on the remaining loaded groups. Analyze is enabled only
-        when at least one customer Suricata group loaded cleanly.
+        (offering Retry / Analyze loaded groups only / Cancel). Customer groups
+        that are not in Suricata format (domain list, standard stateful rules)
+        are skipped and named in the status line; they no longer block the
+        review. Analyze is enabled when at least one customer Suricata group
+        loaded cleanly; the report header lists every group not analyzed.
         """
         customer_refs = facts.customer_refs()
         total = len(customer_refs)
@@ -655,12 +658,15 @@ class FirewallPolicyDialog:
             # "loaded": drop the failed refs and continue with the rest.
             pairs = [(ref, src) for ref, src in pairs if not src.load_error]
 
-        # --- Suricata-format gate -----------------------------------------
+        # --- Suricata-format filter ---------------------------------------
+        # Groups in another format are skipped (and listed as not analyzed in
+        # the report header) instead of blocking the whole review.
         offenders = [
             (ref, src)
             for ref, src in pairs
             if ref.rule_format != FORMAT_SURICATA
         ]
+        skipped_note = ""
         if offenders:
             offender_text = "; ".join(
                 "{0} \u2014 {1}".format(
@@ -669,19 +675,18 @@ class FirewallPolicyDialog:
                 )
                 for ref, _ in offenders
             )
-            self._set_status(
-                "These customer rule group(s) are not in Suricata format and "
-                "cannot be analyzed: {0}.".format(offender_text)
+            skipped_note = (
+                " Not analyzed (not in Suricata format): {0}.".format(offender_text)
             )
-            self.analyze_btn.config(state=tk.DISABLED)
-            return
+            pairs = [(ref, src) for ref, src in pairs if ref.rule_format == FORMAT_SURICATA]
 
-        # All gates passed: assemble the analyzable Suricata sources in
-        # ascending-priority (customer_refs) order.
+        # Assemble the analyzable Suricata sources in ascending-priority
+        # (customer_refs) order.
         self._loaded_sources = [src for _, src in pairs]
         if not self._loaded_sources:
             self._set_status(
                 "No customer Suricata rule groups are available to analyze."
+                + skipped_note
             )
             self.analyze_btn.config(state=tk.DISABLED)
             return
@@ -698,6 +703,7 @@ class FirewallPolicyDialog:
             "Ready to analyze: {0} customer Suricata group(s).".format(
                 len(self._loaded_sources)
             )
+            + skipped_note
         )
         self.analyze_btn.config(state=tk.NORMAL)
 
@@ -779,7 +785,17 @@ class FirewallPolicyDialog:
         """
         if self._facts is None or not self._loaded_sources:
             return
-        policy_set = PolicySet(groups=list(self._loaded_sources))
+        # Resolve $HOME_NET from the policy itself (policy level, else the AWS
+        # default VPC CIDR) -- never from the open editor's variables.
+        home_spec, home_source, home_detail = self._facts.effective_home_net()
+        analyzed_arns = {src.origin_path for src in self._loaded_sources}
+        policy_set = PolicySet(
+            groups=list(self._loaded_sources),
+            policy_home_net=home_spec,
+            home_net_source=home_source,
+            home_net_detail=home_detail,
+            has_unanalyzed_groups=bool(not_analyzed_refs(self._facts, analyzed_arns)),
+        )
         self.result = (self._facts, policy_set)
         self._destroy()
 

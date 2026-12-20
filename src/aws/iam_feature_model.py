@@ -120,6 +120,16 @@ _ORDERED_ACTIONS: Tuple[Tuple[str, str], ...] = (
     # by rg_import; the action union handles the overlap).
     ("analyze_policy", "network-firewall:ListFirewallPolicies"),
     ("analyze_policy", "network-firewall:DescribeFirewallPolicy"),
+    # Review Firewall Policy — AWS default $HOME_NET (firewall VPC CIDR) when
+    # the policy does not define one.
+    ("analyze_policy", "network-firewall:ListFirewalls"),
+    ("analyze_policy", "network-firewall:DescribeFirewall"),
+    ("analyze_policy", "ec2:DescribeVpcs"),
+    # Review Firewall Policy also classifies and fetches the policy's customer
+    # rule groups, so it needs the rule-group reads on its own (shared with
+    # rg_import; the union keeps each action once, at its first occurrence).
+    ("analyze_policy", "network-firewall:ListRuleGroups"),
+    ("analyze_policy", "network-firewall:DescribeRuleGroup"),
 )
 
 
@@ -246,7 +256,9 @@ FEATURES: Tuple[Feature, ...] = (
                 (
                     "network-firewall:ListFirewallPolicies - List firewall policies in the account/Region",
                     "network-firewall:DescribeFirewallPolicy - Read a policy's composition, default actions, and rule order",
-                    "Note: also uses ListRuleGroups/DescribeRuleGroup (shared with Rule Group Direct Import) to classify and fetch customer-owned groups",
+                    "network-firewall:ListFirewalls / DescribeFirewall - Find the firewalls that use the policy (for the default $HOME_NET)",
+                    "ec2:DescribeVpcs - Read the firewall VPC CIDR blocks (the default $HOME_NET when the policy does not set one)",
+                    "network-firewall:ListRuleGroups / DescribeRuleGroup - Classify the policy's rule groups and fetch the customer-owned ones (shared with Rule Group Direct Import)",
                 ),
             ),
         ),

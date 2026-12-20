@@ -6,10 +6,10 @@ The rule analyzer and flow tester have their own separate version numbers.
 """
 
 # Main program version - update this single location for version changes
-MAIN_VERSION = "2.15.1"
+MAIN_VERSION = "2.15.5"
 
 # Rule analyzer version (managed separately)
-ANALYZER_VERSION = "4.0.4"
+ANALYZER_VERSION = "4.0.5"
 
 # Flow tester version (managed separately)
 FLOW_TESTER_VERSION = "1.3.0"

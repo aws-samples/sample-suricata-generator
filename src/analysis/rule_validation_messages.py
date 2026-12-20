@@ -472,7 +472,8 @@ VERBOSE_TEMPLATES = {
         "flowbit Checked but Never Set",
         "This rule checks the flowbit '{name}' with flowbits:{op}, but no active rule "
         "in this file sets it with flowbits:set or flowbits:toggle. AWS Network "
-        "Firewall rejects a rule group with a flowbit that is checked but never set.\n\n"
+        "Firewall rejects a rule group with a flowbits:isset check on a flowbit that "
+        "is never set.\n\n"
         "Please either:\n"
         "1. Add a rule that sets '{name}', or\n"
         "2. Remove or correct the flowbits:{op},{name} check."),

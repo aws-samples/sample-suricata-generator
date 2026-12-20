@@ -111,9 +111,23 @@ def _default_actions_display(facts: PolicyFacts) -> str:
 
 
 def _home_net_display(facts: PolicyFacts) -> str:
-    """Return the joined policy ``$HOME_NET`` or the inherits-default sentinel."""
+    """Return the policy ``$HOME_NET`` and where it comes from.
+
+    The policy's own value; else the AWS default (the CIDR of the VPC of the
+    firewalls that use the policy); else the inherits-default sentinel with the
+    reason the default could not be read.
+    """
     if facts.policy_home_net:
         return ", ".join(facts.policy_home_net)
+    default = getattr(facts, "home_net_default", None)
+    if default:
+        firewalls = ", ".join(getattr(facts, "home_net_default_firewalls", None) or [])
+        where = " of {0}".format(firewalls) if firewalls else ""
+        return "{0} (not set in the policy; AWS default: the VPC CIDR{1})".format(
+            ", ".join(default), where)
+    error = getattr(facts, "home_net_default_error", None)
+    if error:
+        return "inherits default (the firewall VPC CIDR could not be determined: {0})".format(error)
     return "inherits default"
 
 

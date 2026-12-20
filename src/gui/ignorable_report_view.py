@@ -716,44 +716,12 @@ class IgnorableReportView:
         return str(source)
 
     def _action_text(self, finding: dict) -> str:
-        """Group-aware action text for cross-group findings, else the stored
-        suggestion verbatim (mirrors rule_analyzer._suggestion_text /
-        _cross_group_suggestion, including the protocol-layering carve-out)."""
-        if self._attribution and hasattr(finding, "get"):
-            attr_data = finding.get("_attribution")
-            if isinstance(attr_data, dict) and attr_data.get("cross_group"):
-                severity = finding.get("severity")
-                return self._cross_group_action(attr_data, severity)
+        """The finding's stored suggestion, verbatim.
+
+        In multi-rule-group runs the analyzer writes group-aware advice when
+        it creates the finding (mirrors rule_analyzer._suggestion_text), so no
+        cross-group override is applied here."""
         return str(finding.get("suggestion", "") or "") if hasattr(finding, "get") else ""
-
-    @staticmethod
-    def _cross_group_action(attr_data, severity=None) -> str:
-        """Cross-group action text, matching rule_analyzer._cross_group_suggestion.
-
-        For a protocol-layering (inter-type) finding, reordering the rule groups
-        cannot change Suricata's type-based processing order, so advise
-        constraining the higher-priority rule rather than a futile group move.
-        For a shadowing finding (same rule-type) the group order genuinely
-        decides, so keep the reorder advice."""
-        refs = attr_data.get("refs", {}) if isinstance(attr_data, dict) else {}
-        upper_attr = (refs.get("upper_line") or refs.get("line1") or {}).get("attribution")
-        lower_attr = (refs.get("lower_line") or refs.get("line2") or {}).get("attribution")
-        upper_name = getattr(upper_attr, "group_name", None) or "the earlier group"
-        lower_name = getattr(lower_attr, "group_name", None) or "the later group"
-        if severity == "protocol_layering":
-            return (
-                "Reordering the rule groups will not change this (Suricata "
-                "processes rules by type, not group or file position); "
-                "constrain the higher-priority rule in {upper} (add flow "
-                "keywords, tighten its scope, or use a port-bearing protocol so "
-                "it is no longer processed as IP-only ahead of the rule in "
-                "{lower}), or leave as-is if the pre-emption is intended.".format(
-                    upper=upper_name, lower=lower_name))
-        return (
-            "Ensure {lower} is evaluated before {upper} "
-            "(move it higher in the list), or move the affected rule into an "
-            "earlier group, so the intended rule takes effect.".format(
-                lower=lower_name, upper=upper_name))
 
     def _set_detail(self, text: str) -> None:
         widget = self._detail_text_widget

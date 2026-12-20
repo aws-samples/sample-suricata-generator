@@ -142,6 +142,34 @@ def _normalize_cidr_set(definition: Optional[str]) -> Optional[FrozenSet[str]]:
     return frozenset(networks)
 
 
+def _negated_cidr_set(definition: Optional[str]) -> Optional[FrozenSet[str]]:
+    """Normalize an all-negated CIDR list ("!a,!b" or "[!a,!b]") to the set of
+    the negated networks. Returns None when any item is not negated or does
+    not parse, so the caller does not draw a conclusion from it."""
+    if not definition:
+        return None
+    networks = set()
+    for raw_token in definition.split(","):
+        token = raw_token.strip().strip("[]").strip()
+        if not token:
+            continue
+        if not token.startswith("!"):
+            return None
+        try:
+            network = ipaddress.ip_network(token[1:].strip(), strict=False)
+        except ValueError:
+            return None
+        networks.add(str(network))
+    if not networks:
+        return None
+    return frozenset(networks)
+
+
+def _group_var(group, name: str) -> Optional[str]:
+    entry = group.variables.get(name)
+    return entry.get("definition") if isinstance(entry, dict) else None
+
+
 def _render_cidr_value(value) -> str:
     """Render a resolved HOME_NET value for the finding description."""
     if value == _INHERITS_DEFAULT:
@@ -262,78 +290,146 @@ class PolicyBestPracticeChecker:
 
     def _check_home_net_consistency(
         self, facts: PolicyFacts, policy_set: PolicySet
-    ) -> Optional[PolicyFinding]:
-        """SEV_WARNING: $HOME_NET resolves to different values (Req 12).
+    ) -> Optional[List[PolicyFinding]]:
+        """$HOME_NET resolves to different values across the policy (Req 12).
 
         Resolves each customer group's Effective_HomeNet (own definition, else
-        the policy-level value, else an inherits-default sentinel), normalizes
-        concrete values to canonical CIDR sets (excluding unparseable ones,
-        Req 12.5), and fires iff >= 2 distinct resolved values remain. Equal
-        normalized sets -- including redundant same-value policy+group
-        definitions -- do not fire (Req 12.2).
+        the policy-level value -- the policy's own, else the AWS default VPC
+        CIDR when it could be read -- else an inherits-default sentinel),
+        normalizes concrete values to canonical CIDR sets (excluding
+        unparseable ones, Req 12.5), and reports only when >= 2 distinct
+        resolved values remain. Equal normalized sets -- including redundant
+        same-value policy+group definitions -- do not fire (Req 12.2).
+
+        Severity follows how AWS Network Firewall resolves the variables. A
+        group without its own $EXTERNAL_NET gets the negation of the
+        policy-level $HOME_NET, even when it defines its own $HOME_NET; a
+        group's explicit $EXTERNAL_NET is used as-is (both observed with live
+        traffic). So:
+
+        * own $HOME_NET, no own $EXTERNAL_NET -> SEV_WARNING (misaligned)
+        * own $EXTERNAL_NET that is not the negation of its own $HOME_NET ->
+          SEV_WARNING (mismatched)
+        * own $HOME_NET with the matching own $EXTERNAL_NET -> SEV_INFO only
+          (the group deliberately uses its own value)
         """
-        policy_defined = bool(facts.policy_home_net)
-        if policy_defined:
-            policy_norm = _normalize_cidr_set(",".join(facts.policy_home_net))
-        else:
-            policy_norm = None
+        policy_list = facts.policy_home_net or getattr(facts, "home_net_default", None)
+        policy_defined = bool(policy_list)
+        policy_norm = _normalize_cidr_set(",".join(policy_list)) if policy_defined else None
+        policy_value = policy_norm if policy_norm is not None else _INHERITS_DEFAULT
 
         # (label, resolved_value) pairs for every usable location.
         pairs = []
         if policy_defined and policy_norm is not None:
-            pairs.append(("policy level", policy_norm))
+            label = "policy level" if facts.policy_home_net else "AWS default (firewall VPC CIDR)"
+            pairs.append((label, policy_norm))
 
+        misaligned, mismatched, aligned, inheritors = [], [], [], []
         for group in policy_set.ordered_groups():
-            entry = group.variables.get("$HOME_NET")
-            own_def = entry.get("definition") if isinstance(entry, dict) else None
+            own_def = _group_var(group, "$HOME_NET")
             if own_def:
                 norm = _normalize_cidr_set(own_def)
                 if norm is None:
                     continue  # UNPARSEABLE: exclude (Req 12.5)
                 pairs.append((group.name, norm))
+                if norm == policy_value:
+                    continue  # redundant same-value definition
+                ext_def = _group_var(group, "$EXTERNAL_NET")
+                if not ext_def:
+                    misaligned.append((group.name, norm))
+                    continue
+                ext_norm = _negated_cidr_set(ext_def)
+                if ext_norm is None and _normalize_cidr_set(ext_def) is None:
+                    # Not a plain CIDR list (e.g. a variable): can't compare.
+                    aligned.append((group.name, norm))
+                elif ext_norm == norm:
+                    aligned.append((group.name, norm))
+                else:
+                    mismatched.append((group.name, norm, ext_def))
             elif policy_defined:
                 if policy_norm is None:
                     continue  # policy value unparseable -> exclude this group too
                 pairs.append((group.name, policy_norm))
             else:
                 pairs.append((group.name, _INHERITS_DEFAULT))
+                inheritors.append(group.name)
 
         # Invert to value -> sorted unique labels.
         value_to_labels = {}
         for label, value in pairs:
             value_to_labels.setdefault(value, set()).add(label)
-
         if len(value_to_labels) < 2:
             return None
 
         enumerated = []
         for value, labels in value_to_labels.items():
             location_list = ", ".join(sorted(labels))
-            enumerated.append(
-                f"{_render_cidr_value(value)} ({location_list})"
-            )
+            enumerated.append(f"{_render_cidr_value(value)} ({location_list})")
         enumerated.sort()
-        description = (
-            "$HOME_NET resolves to more than one value across the policy. "
-            "AWS Network Firewall derives $EXTERNAL_NET from the policy-level "
-            "$HOME_NET and does not recompute it per rule group, so divergent "
-            "$HOME_NET definitions misalign $EXTERNAL_NET and rules may match "
-            "unexpected traffic. Distinct values found: "
-            + "; ".join(enumerated)
-            + "."
-        )
-        return PolicyFinding(
-            check_id="home_net_consistency",
-            severity=SEV_WARNING,
-            title="$HOME_NET resolves to different values across the policy",
-            description=description,
-            recommendation=(
-                "Make $HOME_NET consistent: prefer a single policy-level "
-                "$HOME_NET value and have rule groups either match it exactly or "
-                "omit their own definition so they inherit it. This keeps the "
-                "derived $EXTERNAL_NET aligned across every group."
-            ),
-        )
+        values_text = "Distinct values found: " + "; ".join(enumerated) + "."
+        if policy_defined and policy_norm is not None:
+            policy_text = _render_cidr_value(policy_norm)
+        else:
+            policy_text = "not set"
+
+        findings: List[PolicyFinding] = []
+        unknown_inherit = (not policy_defined) and bool(inheritors)
+        if misaligned or mismatched or unknown_inherit:
+            details = []
+            for name, value in misaligned:
+                details.append(
+                    f"Rule group {name} defines its own $HOME_NET "
+                    f"({_render_cidr_value(value)}) but not $EXTERNAL_NET, so AWS "
+                    "Network Firewall gives it $EXTERNAL_NET as the negation of the "
+                    f"policy-level $HOME_NET ({policy_text}), not of its own; rules in "
+                    "that group that use $EXTERNAL_NET may match unexpected traffic.")
+            for name, value, ext_def in mismatched:
+                details.append(
+                    f"Rule group {name} defines $EXTERNAL_NET ({ext_def}), which is "
+                    f"not the negation of its own $HOME_NET ({_render_cidr_value(value)}), "
+                    "so its rules may match unexpected traffic.")
+            if unknown_inherit:
+                details.append(
+                    "Rule group(s) " + ", ".join(inheritors) + " don't define "
+                    "$HOME_NET and the policy doesn't either, so they use the AWS "
+                    "default, which may differ from the values above.")
+            findings.append(PolicyFinding(
+                check_id="home_net_consistency",
+                severity=SEV_WARNING,
+                title="$HOME_NET resolves to different values across the policy",
+                description=(
+                    "$HOME_NET resolves to more than one value across the policy. "
+                    + " ".join(details) + " " + values_text
+                ),
+                recommendation=(
+                    "Make $HOME_NET consistent: prefer a single policy-level "
+                    "$HOME_NET value and have rule groups either match it exactly or "
+                    "omit their own definition so they inherit it. A rule group that "
+                    "needs its own $HOME_NET should also define $EXTERNAL_NET as its "
+                    "negation."
+                ),
+            ))
+        if aligned:
+            listed = "; ".join(
+                f"{name} ({_render_cidr_value(value)})" for name, value in aligned)
+            findings.append(PolicyFinding(
+                check_id="home_net_group_override",
+                severity=SEV_INFO,
+                title="Rule groups use their own $HOME_NET",
+                description=(
+                    "These rule groups define their own $HOME_NET and a matching "
+                    "$EXTERNAL_NET, so AWS Network Firewall uses them instead of the "
+                    f"policy-level $HOME_NET ({policy_text}): {listed}. Addresses in one "
+                    "value but not the other are treated as internal by some groups "
+                    "and as external by others. " + values_text
+                ),
+                recommendation=(
+                    "No change is needed if this is intended. Otherwise set both "
+                    "variables in the group to match the policy, or remove both so "
+                    "the group inherits the policy-level value."
+                ),
+            ))
+        return findings or None
 
     def _check_drop_without_alert(
         self, facts: PolicyFacts, policy_set: PolicySet

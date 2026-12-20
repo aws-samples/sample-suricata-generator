@@ -460,6 +460,22 @@ class FileManager:
         return (size_bytes <= self.RULES_STRING_MAX_BYTES, size_bytes,
                 self.RULES_STRING_MAX_BYTES)
     
+    @staticmethod
+    def _escape_hcl_template(text: str) -> str:
+        """Escape Terraform template sequences so text is taken literally.
+
+        In HCL strings and heredocs, "${" starts an interpolation and "%{"
+        starts a directive; "$${" and "%%{" produce the literal characters.
+        """
+        return text.replace('${', '$${').replace('%{', '%%{')
+
+    @classmethod
+    def _hcl_quoted(cls, text: str) -> str:
+        """Return text as a double-quoted HCL string literal."""
+        escaped = (str(text).replace('\\', '\\\\').replace('"', '\\"')
+                   .replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t'))
+        return '"' + cls._escape_hcl_template(escaped) + '"'
+
     def generate_terraform_template(self, rules: List[SuricataRule], variables: dict,
                                    tags: dict = None, test_mode: bool = False,
                                     default_drop: bool = False,
@@ -487,6 +503,10 @@ class FileManager:
         is_valid, exclusivity_message = self._check_reference_exclusivity(variables)
         if not is_valid:
             raise ValueError(exclusivity_message)
+        # Same ARN under two @ variables: AWS rejects the rule group.
+        is_valid, duplicate_message = self._check_duplicate_reference_arns(variables)
+        if not is_valid:
+            raise ValueError(duplicate_message)
 
         # STEP 1: Prepare rules for export (precedence simulation in test mode)
         export_rules = self._prepare_rules_for_export(rules, test_mode, default_drop)
@@ -499,6 +519,11 @@ class FileManager:
         # test-mode warning block). AWS Network Firewall requires LF line endings
         # (see GitHub issue hashicorp/terraform-provider-aws#40856).
         rules_string = self._join_rules_string(export_rules, test_mode)
+
+        # Terraform heredocs are templates: "${" and "%{" start interpolation
+        # and directives, so rules such as content:"${jndi:" fail to parse.
+        # Escape them so AWS receives the rules text unchanged.
+        rules_string = self._escape_hcl_template(rules_string)
         
         # Analyze variable usage in rules to determine correct types
         variable_usage = self.analyze_variable_usage(export_rules)
@@ -573,13 +598,13 @@ class FileManager:
         
         # Generate tags section (always include at minimum the Name tag)
         tags_section = '  tags = {\n'
-        tags_section += f'    Name = "{rule_group_name}"\n'
+        tags_section += f'    Name = {self._hcl_quoted(rule_group_name)}\n'
         
-        # Add user-defined tags automatically (no prompts)
+        # Add user-defined tags automatically (no prompts). Keys are quoted
+        # because AWS tag keys may contain spaces, ':', '/', '.', '@', '+',
+        # '=' or start with a digit, none of which are valid bare HCL keys.
         for key, value in sorted(tags.items()):
-            # Escape quotes in values
-            escaped_value = value.replace('"', '\\"')
-            tags_section += f'    {key} = "{escaped_value}"\n'
+            tags_section += f'    {self._hcl_quoted(key)} = {self._hcl_quoted(value)}\n'
         
         tags_section += '  }\n'
         
@@ -588,7 +613,14 @@ class FileManager:
             description = f"{TEMPLATE_DESCRIPTION_PREFIX} {description}"
 
         # Generate template
-        template = f'''resource "aws_networkfirewall_rule_group" "suricata_rule_group" {{
+        # Minimum provider stated as a comment only: a required_providers block
+        # here would conflict with the one most configurations already declare
+        # ("Duplicate required providers configuration" on terraform init).
+        # 4.48.0 is the first provider release that accepts reference_sets.
+        template = f'''# Requires the hashicorp/aws provider version 4.48.0 or later.
+# Declare it in your own required_providers block; it is not included here
+# so this file can be added to a configuration that already declares it.
+resource "aws_networkfirewall_rule_group" "suricata_rule_group" {{
   capacity    = {capacity}
   description = "{description}"
   name        = "{rule_group_name}"
@@ -636,6 +668,10 @@ EOF
         is_valid, exclusivity_message = self._check_reference_exclusivity(variables)
         if not is_valid:
             raise ValueError(exclusivity_message)
+        # Same ARN under two @ variables: AWS rejects the rule group.
+        is_valid, duplicate_message = self._check_duplicate_reference_arns(variables)
+        if not is_valid:
+            raise ValueError(duplicate_message)
 
         # STEP 1: Prepare rules for export (precedence simulation in test mode)
         export_rules = self._prepare_rules_for_export(rules, test_mode, default_drop)
@@ -1074,6 +1110,45 @@ EOF
             return False, message
 
         return True, ""
+
+    def _check_duplicate_reference_arns(self, variables: dict) -> tuple[bool, str]:
+        """Check that no two @ variables point to the same ARN.
+
+        AWS Network Firewall rejects a rule group whose IPSetReferences contain
+        the same ARN under more than one key ("IPSetReferences is invalid"),
+        for both prefix lists and container associations (verified with
+        CreateRuleGroup DryRun). Every @ variable with a definition is exported,
+        so all of them are checked. Shared gate for Terraform, CloudFormation
+        and Direct Deploy.
+
+        Returns:
+            tuple[bool, str]: (True, "") when every ARN is used once;
+                (False, message) listing each duplicated ARN and its variables.
+        """
+        if not variables:
+            return True, ""
+        names_by_arn = {}
+        for var_name, entry in variables.items():
+            if not var_name.startswith('@'):
+                continue
+            definition = entry.get("definition", "") if isinstance(entry, dict) else entry
+            arn = (definition or "").strip()
+            if arn:
+                names_by_arn.setdefault(arn, []).append(var_name)
+        duplicates = {arn: names for arn, names in names_by_arn.items() if len(names) > 1}
+        if not duplicates:
+            return True, ""
+        lines = []
+        for arn in sorted(duplicates):
+            lines.append(f"  {arn}\n    used by: {', '.join(sorted(duplicates[arn]))}")
+        message = (
+            "Duplicate reference ARNs: AWS Network Firewall rejects a rule group "
+            "in which more than one @ variable points to the same ARN.\n\n"
+            + "\n".join(lines)
+            + "\n\nKeep one variable for each ARN in the Variables tab and update "
+            "the rules that use the others."
+        )
+        return False, message
     
     def detect_header(self, rules: List[SuricataRule]) -> tuple[bool, Optional[str]]:
         """Detect if file has our header format and extract creation timestamp"""
@@ -1314,6 +1389,10 @@ EOF
         if not is_valid:
             messagebox.showerror("Reference-Type Exclusivity Violation", exclusivity_message)
             return False
+        is_valid, duplicate_message = self._check_duplicate_reference_arns(variables)
+        if not is_valid:
+            messagebox.showerror("Duplicate Reference ARNs", duplicate_message)
+            return False
 
         # STEP 0b: Warn when container references exceed the AWS limit of 30
         # (R7.5). Non-blocking: allow the user to proceed (AWS is authoritative).
@@ -1525,6 +1604,10 @@ EOF
                     export_details['default_drop_emulation'] = bool(default_drop)
                 action = 'test_export' if test_mode else 'production_export'
                 parent_app.add_history_entry(action, export_details)
+                # Write the export entry now (see write_last_export_entry_to_history)
+                write_now = getattr(parent_app, 'write_last_export_entry_to_history', None)
+                if callable(write_now):
+                    write_now()
             
             return True
             

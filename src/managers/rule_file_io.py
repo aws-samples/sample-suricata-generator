@@ -199,30 +199,24 @@ def save_history_file(suricata_filename: str, pending_history: List):
             except:  # noqa: E722  (unchanged from the original save code)
                 pass
 
-        # Separate different entry types
-        snapshot_entries = [e for e in pending_history if 'rule_snapshot' in e.get('details', {})]
-        regular_entries = [e for e in pending_history
-                           if 'rule_snapshot' not in e.get('details', {})]
-
-        # Handle v2.0 snapshot entries using RevisionManager
-        if snapshot_entries:
-            try:
-                from src.managers.revision_manager import RevisionManager
-                revision_manager = RevisionManager(history_filename)
-
-                # Write snapshot entries directly (batch write)
-                revision_manager.write_pending_snapshots(snapshot_entries)
-            except Exception:
-                # If RevisionManager fails, fall back to regular append
-                history_data['changes'].extend(snapshot_entries)
-
-        # Handle regular v1.0 entries (append to changes)
-        if regular_entries:
-            history_data['changes'].extend(regular_entries)
-
-            # Save updated history as valid JSON
-            with open(history_filename, 'w', encoding='utf-8') as f:
-                json.dump(history_data, f, indent=2, ensure_ascii=False)
+        if isinstance(history_data, dict) and 'changes' not in history_data:
+            history_data['changes'] = []
+        if not isinstance(history_data, dict) or not isinstance(history_data.get('changes'), list):
+            history_data = {
+                'file': os.path.basename(suricata_filename),
+                'tracking_enabled': datetime.datetime.now().isoformat(),
+                'changes': []
+            }
+        # Append every pending entry, in order, and write the file once.
+        # (Rule-snapshot entries and other entries used to be written by two
+        # separate writes, and the second one dropped the snapshots.)
+        history_data['changes'].extend(pending_history)
+        # Rule snapshots make it a v2.0 history; set the version only if absent
+        has_snapshots = any('rule_snapshot' in (e.get('details') or {}) for e in pending_history)
+        if has_snapshots and 'format_version' not in history_data:
+            history_data['format_version'] = '2.0'
+        with open(history_filename, 'w', encoding='utf-8') as f:
+            json.dump(history_data, f, indent=2, ensure_ascii=False)
 
     except PermissionError:
         pass  # Cannot write history file
@@ -232,6 +226,54 @@ def save_history_file(suricata_filename: str, pending_history: List):
         pass  # Cannot serialize history data
     except (ValueError, KeyError):
         pass  # Other errors
+
+
+def append_history_entries(history_filename: str, entries: List) -> bool:
+    """Append entries to a .history file now, without a full file save.
+
+    Used to record an export as soon as it succeeds, so the record is kept even
+    if the rules file is never saved again. The existing content is kept as is
+    (including its format version), a new file is created if there is none,
+    and the file is replaced atomically. An unreadable existing file is never
+    overwritten.
+
+    Returns:
+        True if the entries were written.
+    """
+    if not entries:
+        return True
+    try:
+        if os.path.exists(history_filename):
+            with open(history_filename, 'r', encoding='utf-8') as f:
+                history_data = json.load(f)
+            if not isinstance(history_data, dict):
+                return False
+        else:
+            history_data = {
+                'format_version': '2.0',
+                'file': os.path.basename(history_filename).replace('.history', '.suricata'),
+                'tracking_enabled': datetime.datetime.now().isoformat(),
+                'changes': []
+            }
+        changes = history_data.setdefault('changes', [])
+        if not isinstance(changes, list):
+            return False
+        changes.extend(entries)
+    except (OSError, ValueError, TypeError):
+        return False
+    temp_filename = history_filename + '.tmp'
+    try:
+        with open(temp_filename, 'w', encoding='utf-8') as f:
+            json.dump(history_data, f, indent=2, ensure_ascii=False)
+        os.replace(temp_filename, history_filename)
+        return True
+    except (OSError, ValueError, TypeError):
+        try:
+            if os.path.exists(temp_filename):
+                os.remove(temp_filename)
+        except OSError:
+            pass
+        return False
 
 
 def save_rules_to_file(filename: str, rules: List, variables: dict,

@@ -17,12 +17,15 @@ Responsibilities:
 - ``fetch_customer_group`` -- fetch and parse a single customer-owned Suricata
   rule group into a ``RuleGroupSource``.
 - ``classify_group_format`` -- classify a rule group's rule format.
+- ``resolve_default_home_net`` -- when a policy does not define ``$HOME_NET``,
+  read the AWS default: the CIDR blocks of the VPC(s) of the firewall(s) that
+  use the policy.
 
 See .kiro/specs/analyze-firewall-policy/design.md,
 "New: src/aws/firewall_policy_api.py".
 """
 
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple
 
 # Optional boto3 import with graceful degradation (mirrors other AWS modules).
 HAS_BOTO3 = False
@@ -105,6 +108,80 @@ def classify_group_format(rule_group_dict) -> str:
     if 'StatefulRules' in rules_source:
         return FORMAT_STANDARD
     return FORMAT_UNKNOWN
+
+
+def resolve_default_home_net(session_manager, region, policy_arn
+                             ) -> Tuple[Optional[List[str]], List[str], Optional[str]]:
+    """Read the AWS default ``$HOME_NET`` for a policy that does not set one.
+
+    When neither the policy nor a rule group defines ``$HOME_NET``, AWS Network
+    Firewall uses the CIDR range of the VPC where the firewall is deployed.
+    This finds the firewalls in ``region`` that use ``policy_arn`` and returns
+    the associated CIDR blocks of their VPCs (the union when several firewalls
+    in different VPCs share the policy).
+
+    Never raises: any failure is returned as the error string.
+
+    Returns:
+        ``(cidrs, firewall_names, error)``. ``cidrs`` is None when the default
+        could not be determined, and ``error`` then says why.
+    """
+    try:
+        client = session_manager.get_client('network-firewall', region_name=region)
+        names: List[str] = []
+        vpc_ids: List[str] = []
+        unsupported: List[str] = []
+        paginator = client.get_paginator('list_firewalls')
+        for page in paginator.paginate():
+            for fw in page.get('Firewalls', []):
+                fw_arn = fw.get('FirewallArn')
+                if not fw_arn:
+                    continue
+                desc = client.describe_firewall(FirewallArn=fw_arn).get('Firewall', {})
+                if desc.get('FirewallPolicyArn') != policy_arn:
+                    continue
+                name = desc.get('FirewallName') or fw.get('FirewallName') or fw_arn
+                vpc_id = desc.get('VpcId')
+                if vpc_id:
+                    names.append(name)
+                    if vpc_id not in vpc_ids:
+                        vpc_ids.append(vpc_id)
+                else:
+                    unsupported.append(name)
+    except Exception as e:  # noqa: BLE001 - reported, never raised
+        return None, [], "could not list the firewalls that use this policy: {0}".format(e)
+
+    if not vpc_ids:
+        if unsupported:
+            return None, [], ("the firewall(s) using this policy ({0}) are not deployed "
+                              "in a VPC, so the VPC CIDR default does not apply".format(
+                                  ", ".join(unsupported)))
+        return None, [], "no firewall in {0} uses this policy".format(region)
+
+    try:
+        ec2 = session_manager.get_client('ec2', region_name=region)
+        resp = ec2.describe_vpcs(VpcIds=vpc_ids)
+    except Exception as e:  # noqa: BLE001
+        return None, names, "could not read the firewall VPC CIDR blocks: {0}".format(e)
+
+    cidrs: List[str] = []
+    for vpc in resp.get('Vpcs', []):
+        for assoc in vpc.get('CidrBlockAssociationSet', []) or []:
+            state = (assoc.get('CidrBlockState') or {}).get('State', 'associated')
+            block = assoc.get('CidrBlock')
+            if block and state == 'associated' and block not in cidrs:
+                cidrs.append(block)
+        for assoc in vpc.get('Ipv6CidrBlockAssociationSet', []) or []:
+            state = (assoc.get('Ipv6CidrBlockState') or {}).get('State', 'associated')
+            block = assoc.get('Ipv6CidrBlock')
+            if block and state == 'associated' and block not in cidrs:
+                cidrs.append(block)
+        if not vpc.get('CidrBlockAssociationSet') and vpc.get('CidrBlock'):
+            if vpc['CidrBlock'] not in cidrs:
+                cidrs.append(vpc['CidrBlock'])
+    if not cidrs:
+        return None, names, "the firewall VPC(s) returned no CIDR blocks"
+    return cidrs, names, None
 
 
 def describe_policy_facts(session_manager, region, policy_arn) -> PolicyFacts:
@@ -196,6 +273,12 @@ def describe_policy_facts(session_manager, region, policy_arn) -> PolicyFacts:
 
     policy_name = policy_response.get('FirewallPolicyName') or policy_arn.rsplit('/', 1)[-1]
 
+    # Policy without its own $HOME_NET: AWS uses the firewall VPC CIDR(s).
+    default_cidrs, default_firewalls, default_error = None, [], None
+    if policy_home_net is None:
+        default_cidrs, default_firewalls, default_error = resolve_default_home_net(
+            session_manager, region, policy_arn)
+
     return PolicyFacts(
         policy_name=policy_name,
         policy_arn=policy_arn,
@@ -207,6 +290,9 @@ def describe_policy_facts(session_manager, region, policy_arn) -> PolicyFacts:
         has_stateless_refs=has_stateless_refs,
         stateless_ref_count=stateless_ref_count,
         stateful_refs=stateful_refs,
+        home_net_default=default_cidrs,
+        home_net_default_firewalls=default_firewalls,
+        home_net_default_error=default_error,
     )
 
 

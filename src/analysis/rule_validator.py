@@ -522,9 +522,13 @@ def find_unset_flowbits(numbered_lines):
         numbered_lines: iterable of ``(line_num, line_text)`` for the rows to
             consider. Comment and blank rows are ignored even if passed.
 
+    Only ``isset`` checks are reported: AWS Network Firewall rejects a rule
+    group whose flowbits:isset checks a bit no rule sets, but accepts an
+    ``isnotset`` check of such a bit (the condition is then always true).
+
     Returns:
-        list of FLOWBITS_ISSET_NOT_SET Findings, one per checked name with no
-        ``set``/``toggle`` anywhere in ``numbered_lines``, in line order.
+        list of FLOWBITS_ISSET_NOT_SET Findings, one per isset-checked name
+        with no ``set``/``toggle`` anywhere in ``numbered_lines``, in line order.
         Each has ``line_num`` of the checking rule, the name's span in that
         line, and params ``{"name", "op"}``. Names are compared exactly.
     """
@@ -534,7 +538,7 @@ def find_unset_flowbits(numbered_lines):
         for op, name, start, end in flowbits_operations(line):
             if op in FLOWBITS_SET_OPS:
                 set_names.add(name)
-            elif op in FLOWBITS_CHECK_OPS:
+            elif op == "isset":
                 checks.append((line_num, op, name, start, end))
     return [
         make_finding("FLOWBITS_ISSET_NOT_SET", start, end, keyword="flowbits",

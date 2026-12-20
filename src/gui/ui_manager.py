@@ -7,6 +7,7 @@ from src.core.constants import SuricataConstants, classify_reference_arn, looks_
 from src.core.suricata_rule import SuricataRule
 from src.core.category_protocols import category_keyword_options
 from src.analysis.effective_hits import SHADOWED_EXPLANATION, SHADOWED_TEST_MODE_NOTE
+from src.analysis import deployment_age as _deployment_age
 from datetime import datetime, timedelta
 from src.aws.iam_feature_model import (
     build_policy_json as _build_iam_policy_json,
@@ -1581,92 +1582,6 @@ class UIManager:
         
         return result[0]
     
-    def _get_rule_age_days(self, sid):
-        """Get the age of a rule in days based on revision history
-        
-        Args:
-            sid: Rule SID to check
-            
-        Returns:
-            tuple: (days_old, creation_date) or (None, None) if unknown
-        """
-        # Check if change tracking is enabled
-        if not self.parent.tracking_enabled:
-            return None, None
-        
-        # Build history filename
-        if self.parent.current_file:
-            history_filename = self.parent.current_file.replace('.suricata', '.history')
-            if not history_filename.endswith('.history'):
-                history_filename += '.history'
-        else:
-            # For unsaved files, check for _unsaved_.history
-            import tempfile
-            temp_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'user_files')
-            if not os.path.exists(temp_dir):
-                temp_dir = tempfile.gettempdir()
-            history_filename = os.path.join(temp_dir, '_unsaved_.history')
-        
-        # If no history file exists, return None
-        if not os.path.exists(history_filename):
-            return None, None
-        
-        try:
-            from src.managers.revision_manager import RevisionManager
-            revision_manager = RevisionManager(history_filename)
-            
-            # Get GUID for this rule (prefer GUID, fallback to SID)
-            rule_guid = self.parent.rule_guids.get(sid)
-            
-            # Get all revisions for this rule
-            if rule_guid:
-                revisions = revision_manager.get_revisions(rule_guid=rule_guid)
-            else:
-                revisions = revision_manager.get_revisions(sid=sid)
-            
-            # Also check pending_history for unsaved changes
-            for entry in self.parent.pending_history:
-                if 'rule_snapshot' in entry.get('details', {}):
-                    snapshot = entry['details']['rule_snapshot']
-                    details = entry['details']
-                    
-                    snapshot_guid = snapshot.get('rule_guid') or details.get('rule_guid')
-                    if (snapshot_guid and snapshot_guid == rule_guid) or \
-                       (not rule_guid and (details.get('sid') == sid or snapshot.get('sid') == sid)):
-                        pending_rev = snapshot.copy()
-                        pending_rev['timestamp'] = entry['timestamp']
-                        revisions.append(pending_rev)
-            
-            if not revisions:
-                return None, None
-            
-            # Find Rev 1 (creation timestamp)
-            rev_1 = next((r for r in revisions if r.get('rev') == 1), None)
-            
-            if not rev_1:
-                # No Rev 1 found, use oldest revision
-                revisions_sorted = sorted(revisions, key=lambda r: r.get('rev', 999))
-                if revisions_sorted:
-                    rev_1 = revisions_sorted[0]
-                else:
-                    return None, None
-            
-            # Calculate days since creation and return both
-            timestamp_str = rev_1['timestamp']
-            if isinstance(timestamp_str, str):
-                creation_date = datetime.fromisoformat(timestamp_str)
-            else:
-                creation_date = timestamp_str
-            
-            # BUG FIX #1: Use date() comparison to count calendar days, not 24-hour periods
-            # If created on 2026-01-03 and today is 2026-01-04, that's 1 day (not 0)
-            days_old = (datetime.now().date() - creation_date.date()).days
-            return days_old, creation_date
-            
-        except Exception as e:
-            # If anything fails, return None
-            return None, None
-    
     def _get_rule_last_modified_date(self, sid):
         """Get the last modified date of a rule (highest revision number)
         
@@ -1897,6 +1812,7 @@ class UIManager:
                 local_file_metadata = []
                 local_file_rule_ages = {}
                 local_file_last_modified = {}
+                local_file_deploy_info = {}
                 
                 if local_selections:
                     from src.analysis.local_file_loader import LocalFileLoader
@@ -1913,12 +1829,22 @@ class UIManager:
                             'sids': sel.get('sids', [])
                         })
                         
-                        # Load rule ages and last modified dates from companion .history files
+                        # Rule ages from the companion .history file: days since
+                        # the deployed version was exported (production and test
+                        # exports kept apart; the results window picks one).
+                        # Earlier files take precedence, as in SID attribution.
                         history_path = loader._get_history_path(sel['path'])
-                        for sid in sel.get('sids', []):
-                            creation_days, last_mod_date = loader.get_rule_history_dates(history_path, sid)
-                            if creation_days is not None:
-                                local_file_rule_ages[sid] = creation_days
+                        local_entries = _deployment_age.load_history_entries(history_path)
+                        new_sids = [s for s in sel.get('sids', []) if s not in local_file_deploy_info]
+                        production = _deployment_age.deployment_ages(local_entries, new_sids)
+                        test = _deployment_age.deployment_ages(local_entries, new_sids, test_mode=True)
+                        for sid in new_sids:
+                            local_file_deploy_info[sid] = {'production': production[sid],
+                                                           'test': test[sid]}
+                            if production[sid]['status'] == _deployment_age.STATUS_DEPLOYED:
+                                local_file_rule_ages[sid] = _deployment_age.days_since(
+                                    production[sid]['deployed_since'])
+                            _, last_mod_date = loader.get_rule_history_dates(history_path, sid)
                             if last_mod_date is not None:
                                 local_file_last_modified[sid] = last_mod_date
                 
@@ -1953,6 +1879,8 @@ class UIManager:
                 # Inject local file last modified dates into results for use in show_usage_results_window
                 if local_file_last_modified:
                     analysis_results['local_file_last_modified'] = local_file_last_modified
+                if local_file_deploy_info:
+                    analysis_results['local_file_deploy_info'] = local_file_deploy_info
                 
                 # Close progress dialog
                 progress_dialog.destroy()
@@ -2254,6 +2182,29 @@ Would you like to run a complete analysis?"""
             at = match.end()
         return html[:at] + "\n    " + box + "\n" + html[at:]
 
+    def _get_history_entries(self):
+        """Change-history entries of the open file: the saved .history file plus
+        unsaved pending entries. [] when change tracking is off."""
+        if not getattr(self.parent, 'tracking_enabled', False):
+            return []
+        entries = []
+        try:
+            if self.parent.current_file:
+                history_filename = self.parent.current_file.replace('.suricata', '.history')
+                if not history_filename.endswith('.history'):
+                    history_filename += '.history'
+            else:
+                import tempfile
+                temp_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'user_files')
+                if not os.path.exists(temp_dir):
+                    temp_dir = tempfile.gettempdir()
+                history_filename = os.path.join(temp_dir, '_unsaved_.history')
+            entries.extend(_deployment_age.load_history_entries(history_filename))
+        except Exception:
+            pass
+        entries.extend(getattr(self.parent, 'pending_history', None) or [])
+        return entries
+
     def _get_last_test_export_date(self):
         """Date of the newest test-mode export in the open file's change history
         (saved .history file plus pending history), or None. Only when change
@@ -2343,32 +2294,46 @@ Would you like to run a complete analysis?"""
         
         ttk.Button(header_frame, text="Refresh All", command=on_refresh).pack(side=tk.RIGHT)
         
-        # Populate days_in_production for all rules using change tracking
-        # This must be done before creating tabs so categorization works correctly
+        # Populate each rule's age before creating tabs so categorization works.
+        # The age counts from when the rule's deployed version was exported
+        # (Terraform, CloudFormation or Direct Deploy), not from when it was
+        # edited; see src/analysis/deployment_age.py. A test-mode analysis
+        # counts test exports instead of production exports.
+        test_mode_analysis = bool(analysis_results.get('test_mode'))
         sid_stats = analysis_results.get('sid_stats', {})
-        for sid in sid_stats.keys():
-            days, creation_date = self._get_rule_age_days(sid)
-            sid_stats[sid]['days_in_production'] = days
-            
-            # BUG FIX: Get last modified date using highest revision (not creation date)
+        current_file_sids = {
+            r.sid for r in self.parent.rules
+            if not getattr(r, 'is_comment', False) and not getattr(r, 'is_blank', False)
+            and getattr(r, 'sid', None) is not None
+        }
+        current_infos = _deployment_age.deployment_ages(
+            self._get_history_entries(),
+            [sid for sid in sid_stats if sid in current_file_sids],
+            rule_guids=getattr(self.parent, 'rule_guids', None) or {},
+            test_mode=test_mode_analysis)
+        for sid, info in current_infos.items():
+            _deployment_age.apply_to_stat(sid_stats[sid], info)
+            # Last Modified column: the rule's newest revision (unchanged)
             last_modified = self._get_rule_last_modified_date(sid)
             if last_modified is not None:
                 sid_stats[sid]['last_modified'] = last_modified
-                
-                # Calculate days since last modification for categorization
-                # This is used to determine if a rule is "Recently Deployed" vs "Confirmed Unused"
-                days_since_mod = (datetime.now().date() - last_modified.date()).days
-                sid_stats[sid]['days_since_last_modified'] = days_since_mod
-            else:
-                sid_stats[sid]['days_since_last_modified'] = days  # Fallback to creation date
         
-        # Also populate days_in_production for local file rules using local_file_rule_ages
-        # This ensures rules from additional local files with companion .history files
-        # get properly categorized into "Recently Deployed" or "Confirmed Unused"
+        # Rules from additional local files: same rule, from each file's own
+        # .history (computed when the analysis ran, see run_usage_analysis)
         local_file_rule_ages = analysis_results.get('local_file_rule_ages', {})
         local_file_last_modified = analysis_results.get('local_file_last_modified', {})
+        local_file_deploy_info = analysis_results.get('local_file_deploy_info') or {}
+        mode_key = 'test' if test_mode_analysis else 'production'
+        for sid, per_mode in local_file_deploy_info.items():
+            if sid in sid_stats and sid not in current_infos:
+                _deployment_age.apply_to_stat(sid_stats[sid], per_mode.get(mode_key) or {})
+                local_file_rule_ages[sid] = sid_stats[sid]['days_in_production']
+                last_mod_date = local_file_last_modified.get(sid)
+                if last_mod_date is not None and sid_stats[sid].get('last_modified') is None:
+                    sid_stats[sid]['last_modified'] = datetime.combine(last_mod_date, datetime.min.time())
+        # .stats files saved before deployment-based ages have only these ages
         for sid, age in local_file_rule_ages.items():
-            if sid in sid_stats:
+            if sid in sid_stats and sid not in local_file_deploy_info and sid not in current_infos:
                 if sid_stats[sid].get('days_in_production') is None:
                     sid_stats[sid]['days_in_production'] = age
                 # Use last_modified from local file history if available
@@ -2719,11 +2684,12 @@ Would you like to run a complete analysis?"""
             stat = sid_stats.get(sid, {})
             # BUG FIX #3: Use days_since_last_modified for categorization (not creation date)
             # This ensures recently modified rules are treated as "Recently Deployed"
-            days = stat.get('days_since_last_modified')
-            
-            if days is None:
+            # A rule added after the last export is not in AWS yet: listed as
+            # Recently Deployed so it is never suggested for removal.
+            bucket = _deployment_age.unused_bucket(stat, min_days)
+            if bucket == 'unknown':
                 never_observed_sids.append(sid)
-            elif days >= min_days:
+            elif bucket == 'confirmed':
                 confirmed_sids.append(sid)
             else:
                 recent_sids.append(sid)
@@ -2950,8 +2916,7 @@ Would you like to run a complete analysis?"""
                             
                             # Get stats from analysis results
                             sid_stat = sid_stats.get(sid, {})
-                            days = sid_stat.get('days_in_production')
-                            days_str = str(days) if days is not None else 'Unknown'
+                            days_str = _deployment_age.format_age(sid_stat)
                             
                             last_mod = sid_stat.get('last_modified')
                             if last_mod:
@@ -2983,10 +2948,11 @@ Would you like to run a complete analysis?"""
                         
                         # Get rule age from local_file_rule_ages
                         sid_stat = sid_stats.get(sid, {})
-                        days = local_file_rule_ages.get(sid)
-                        if days is None:
-                            days = sid_stat.get('days_in_production')
-                        days_str = str(days) if days is not None else 'Unknown'
+                        if sid_stat.get('deploy_status') or sid_stat.get('days_in_production') is not None:
+                            days_str = _deployment_age.format_age(sid_stat)
+                        else:
+                            days = local_file_rule_ages.get(sid)
+                            days_str = str(days) if days is not None else 'Unknown'
                         
                         last_mod = sid_stat.get('last_modified')
                         if last_mod:
@@ -3296,6 +3262,19 @@ Would you like to run a complete analysis?"""
             ttk.Label(stats_frame, 
                      text=f"Count: {count} ({percentage:.1f}% of rules)",
                      font=("TkDefaultFont", 10)).pack(anchor=tk.W)
+            
+            # Explain the age markers when this sub-tab shows any
+            sub_stats = [sid_stats.get(s, {}) for s in sids_list]
+            age_notes = []
+            if any(_deployment_age.is_not_deployed(s) for s in sub_stats):
+                age_notes.append("Not deployed: added after the last export, so it is not in AWS yet.")
+            if any(s.get('edited_since_export') and not _deployment_age.is_not_deployed(s)
+                   for s in sub_stats):
+                age_notes.append("(edited): changed since the last export. The age is that of the "
+                                 "version in AWS.")
+            for note in age_notes:
+                ttk.Label(stats_frame, text=note,
+                          font=("TkDefaultFont", 9)).pack(anchor=tk.W)
             
             return sub_tab
         
@@ -4904,8 +4883,8 @@ Would you like to run a complete analysis?"""
                         last_hit_days = stats['last_hit_days']
                         stat_items.append(("Last hit:", f"{last_hit_days} days ago"))
 
-                    if stats.get('days_in_production') is not None:
-                        stat_items.append(("Age of rule:", f"{stats['days_in_production']} days"))
+                    if stats.get('days_in_production') is not None or _deployment_age.is_not_deployed(stats):
+                        stat_items.append(("Age of rule:", _deployment_age.format_age(stats, " days")))
 
                     for label, value in stat_items:
                         row = ttk.Frame(stats_grid)
@@ -6702,8 +6681,7 @@ Would you like to run a complete analysis?"""
                 if rule:
                     line_num = self.parent.rules.index(rule) + 1
                     stat = sid_stats.get(sid, {})
-                    days = stat.get('days_in_production')
-                    days_str = f"{days}d" if days is not None else 'Unknown'
+                    days_str = _deployment_age.format_age(stat, "d")
                     message = rule.message[:40] + "..." if len(rule.message) > 40 else rule.message
                     source_display = source_label[:23] + '..' if len(source_label) > 25 else source_label
                     
@@ -6711,8 +6689,7 @@ Would you like to run a complete analysis?"""
                 elif sid in local_file_rules_text:
                     # Local file rule not in current editor
                     stat = sid_stats.get(sid, {})
-                    days = stat.get('days_in_production')
-                    days_str = f"{days}d" if days is not None else 'Unknown'
+                    days_str = _deployment_age.format_age(stat, "d")
                     source_display = source_label[:23] + '..' if len(source_label) > 25 else source_label
                     # Extract message from rule text
                     rule_text = local_file_rules_text[sid]
@@ -6859,8 +6836,7 @@ Would you like to run a complete analysis?"""
             if rule:
                 line_num = self.parent.rules.index(rule) + 1
                 stat = sid_stats.get(sid, {})
-                days = stat.get('days_in_production')
-                days_str = f"{days} days" if days is not None else 'Unknown'
+                days_str = _deployment_age.format_age(stat, " days")
                 message = rule.message
                 
                 html += f'''
@@ -6875,8 +6851,7 @@ Would you like to run a complete analysis?"""
             elif sid in local_file_rules_text:
                 # Local file rule
                 stat = sid_stats.get(sid, {})
-                days = stat.get('days_in_production')
-                days_str = f"{days} days" if days is not None else 'Unknown'
+                days_str = _deployment_age.format_age(stat, " days")
                 rule_text = local_file_rules_text[sid]
                 import re
                 msg_match = re.search(r'msg:"([^"]*)"', rule_text)
@@ -7492,8 +7467,8 @@ Would you like to run a complete analysis?"""
             if stats.get('last_hit_days') is not None:
                 f.write(f"Last hit: {stats['last_hit_days']} days ago\n")
             
-            if stats.get('days_in_production') is not None:
-                f.write(f"Age of rule: {stats['days_in_production']} days\n")
+            if stats.get('days_in_production') is not None or _deployment_age.is_not_deployed(stats):
+                f.write(f"Age of rule: {_deployment_age.format_age(stats, ' days')}\n")
             
             f.write("\n")
             f.write("RULE INFORMATION\n")
@@ -7642,9 +7617,9 @@ Would you like to run a complete analysis?"""
             html += f'''
             <tr><td>Last Hit</td><td>{stats['last_hit_days']} days ago</td></tr>'''
         
-        if stats.get('days_in_production') is not None:
+        if stats.get('days_in_production') is not None or _deployment_age.is_not_deployed(stats):
             html += f'''
-            <tr><td>Age of Rule</td><td>{stats['days_in_production']} days</td></tr>'''
+            <tr><td>Age of Rule</td><td>{_deployment_age.format_age(stats, ' days')}</td></tr>'''
         
         html += '''
         </table>
@@ -7969,7 +7944,9 @@ Would you like to run a complete analysis?"""
                 try:
                     if val == 'Unknown':
                         return 999999  # Unknown goes to end
-                    return int(val)
+                    if val == _deployment_age.NOT_DEPLOYED_LABEL:
+                        return -1  # Not deployed yet: newest of all
+                    return int(val.split()[0])  # "12" or "12 (edited)"
                 except (ValueError, TypeError):
                     return 999999
             # For "Last Modified" column, handle date format YYYY-MM-DD
@@ -8691,12 +8668,12 @@ Would you like to run a complete analysis?"""
         src_net_label = ttk.Label(fields_frame, text="Source Network:")
         src_net_label.grid(row=1, column=0, sticky=tk.W, padx=(0, 5), pady=(5, 0))
         self.src_net_var = tk.StringVar(value="$HOME_NET")
-        self.src_net_entry = ttk.Entry(fields_frame, textvariable=self.src_net_var, width=15)
-        self.src_net_entry.grid(row=1, column=1, sticky=tk.W, padx=(0, 20), pady=(5, 0))
+        self.src_net_entry = ttk.Entry(fields_frame, textvariable=self.src_net_var, width=50)
+        self.src_net_entry.grid(row=1, column=1, sticky=tk.W+tk.E, padx=(0, 20), pady=(5, 0))
         self.src_net_entry.bind("<Button-3>", self.on_entry_right_click)
         
         # Add tooltip for source network
-        self.create_tooltip(self.src_net_entry, 
+        self.create_tooltip(self.src_net_entry, lambda: self._network_tooltip_text(self.src_net_var,
             "Source Network Examples:\n" +
             "• any\n" +
             "• $HOME_NET (variable)\n" +
@@ -8704,17 +8681,17 @@ Would you like to run a complete analysis?"""
             "• 192.168.1.0/24 (single CIDR)\n" +
             "• !192.168.1.5 (negation)\n" +
             "• [10.0.0.0/24, !10.0.0.5] (group)\n" +
-            "• [$HOME_NET, !192.168.1.0/24] (variable group)")
+            "• [$HOME_NET, !192.168.1.0/24] (variable group)"))
         
         dst_net_label = ttk.Label(fields_frame, text="Dest Network:")
         dst_net_label.grid(row=1, column=2, sticky=tk.W, padx=(0, 5), pady=(5, 0))
         self.dst_net_var = tk.StringVar(value="$EXTERNAL_NET")
-        self.dst_net_entry = ttk.Entry(fields_frame, textvariable=self.dst_net_var, width=15)
-        self.dst_net_entry.grid(row=1, column=3, sticky=tk.W, pady=(5, 0))
+        self.dst_net_entry = ttk.Entry(fields_frame, textvariable=self.dst_net_var, width=50)
+        self.dst_net_entry.grid(row=1, column=3, sticky=tk.W+tk.E, pady=(5, 0))
         self.dst_net_entry.bind("<Button-3>", self.on_entry_right_click)
         
         # Add tooltip for destination network
-        self.create_tooltip(self.dst_net_entry,
+        self.create_tooltip(self.dst_net_entry, lambda: self._network_tooltip_text(self.dst_net_var,
             "Destination Network Examples:\n" +
             "• any\n" +
             "• $EXTERNAL_NET (variable)\n" +
@@ -8722,19 +8699,19 @@ Would you like to run a complete analysis?"""
             "• 192.168.1.0/24 (single CIDR)\n" +
             "• !192.168.1.5 (negation)\n" +
             "• [10.0.0.0/24, !10.0.0.5] (group)\n" +
-            "• [$EXTERNAL_NET, !$HOME_NET] (variable group)")
+            "• [$EXTERNAL_NET, !$HOME_NET] (variable group)"))
         
         # Row 3: Source Port, Dest Port with validation warnings
         ttk.Label(fields_frame, text="Source Port:").grid(row=2, column=0, sticky=tk.W, padx=(0, 5), pady=(5, 0))
         self.src_port_var = tk.StringVar(value="any")
         self.src_port_entry = ttk.Entry(fields_frame, textvariable=self.src_port_var, width=15)
-        self.src_port_entry.grid(row=2, column=1, sticky=tk.W, padx=(0, 20), pady=(5, 0))
+        self.src_port_entry.grid(row=2, column=1, sticky=tk.W+tk.E, padx=(0, 20), pady=(5, 0))
         self.src_port_entry.bind("<Button-3>", self.on_entry_right_click)
         
         ttk.Label(fields_frame, text="Dest Port:").grid(row=2, column=2, sticky=tk.W, padx=(0, 5), pady=(5, 0))
         self.dst_port_var = tk.StringVar(value="any")
         self.dst_port_entry = ttk.Entry(fields_frame, textvariable=self.dst_port_var, width=15)
-        self.dst_port_entry.grid(row=2, column=3, sticky=tk.W, pady=(5, 0))
+        self.dst_port_entry.grid(row=2, column=3, sticky=tk.W+tk.E, pady=(5, 0))
         self.dst_port_entry.bind("<Button-3>", self.on_entry_right_click)
         
         # Row 4: Message
@@ -10360,6 +10337,27 @@ Would you like to run a complete analysis?"""
         if var_type in ["ip_set", "port_set", "reference", "container_association"] and not var_name:
             name_entry.icursor(1)  # Position cursor after the "$" or "@"
     
+    @staticmethod
+    def _format_sid_list(sids, limit=10):
+        """'SID: 5' / 'SIDs: 1, 2, 3' / 'SIDs: 1, ..., 10 and 4 more'."""
+        sids = list(sids or [])
+        shown = ", ".join(str(s) for s in sids[:limit])
+        more = f" and {len(sids) - limit} more" if len(sids) > limit else ""
+        return f"{'SID' if len(sids) == 1 else 'SIDs'}: {shown}{more}"
+    
+    def _advanced_editor_sids_text(self, details, primary):
+        """SIDs recorded in an Advanced Editor history entry, for the Change
+        History line: ' (SID: 5)' when they match the entry's kind (added or
+        modified), labelled when both kinds are listed, '' when none (entries
+        written before SIDs were recorded)."""
+        present = [(kind, details.get(kind + '_sids')) for kind in ('added', 'modified')]
+        present = [(kind, sids) for kind, sids in present if sids]
+        if not present:
+            return ""
+        if len(present) == 1 and present[0][0] == primary:
+            return f" ({self._format_sid_list(present[0][1])})"
+        return " (" + "; ".join(f"{kind} {self._format_sid_list(sids)}" for kind, sids in present) + ")"
+    
     def refresh_history_display(self):
         """Refresh the history display with current tracking data"""
         self.parent.history_text.config(state=tk.NORMAL)
@@ -10663,7 +10661,7 @@ Would you like to run a complete analysis?"""
                     rules_before = details.get('rules_before', '?')
                     rules_after = details.get('rules_after', '?')
                     rule_word = "rule" if count == 1 else "rules"
-                    self.parent.history_text.insert(tk.END, f"[Advanced Editor] Added {count} {rule_word} | Total: {rules_before} → {rules_after} rules\n")
+                    self.parent.history_text.insert(tk.END, f"[Advanced Editor] Added {count} {rule_word}{self._advanced_editor_sids_text(details, 'added')} | Total: {rules_before} → {rules_after} rules\n")
                 elif action == 'advanced_editor_rules_deleted':
                     count = details.get('count', '?')
                     rules_before = details.get('rules_before', '?')
@@ -10677,9 +10675,9 @@ Would you like to run a complete analysis?"""
                     rule_word = "rule" if count == 1 else "rules"
                     # Only show arrow notation if counts differ (for consistency)
                     if rules_before == rules_after:
-                        self.parent.history_text.insert(tk.END, f"[Advanced Editor] Modified {count} {rule_word} | Total: {rules_after} rules\n")
+                        self.parent.history_text.insert(tk.END, f"[Advanced Editor] Modified {count} {rule_word}{self._advanced_editor_sids_text(details, 'modified')} | Total: {rules_after} rules\n")
                     else:
-                        self.parent.history_text.insert(tk.END, f"[Advanced Editor] Modified {count} {rule_word} | Total: {rules_before} → {rules_after} rules\n")
+                        self.parent.history_text.insert(tk.END, f"[Advanced Editor] Modified {count} {rule_word}{self._advanced_editor_sids_text(details, 'modified')} | Total: {rules_before} → {rules_after} rules\n")
                 elif action == 'advanced_editor_bulk_changes':
                     rules_before = details.get('rules_before', '?')
                     rules_after = details.get('rules_after', '?')
@@ -10697,6 +10695,9 @@ Would you like to run a complete analysis?"""
                         self.parent.history_text.insert(tk.END, f"  - Deleted: {rules_deleted} rules\n")
                     if rules_modified > 0:
                         self.parent.history_text.insert(tk.END, f"  - Modified: {rules_modified} rules\n")
+                    for sid_key, sid_label in (('added_sids', 'Added'), ('modified_sids', 'Modified')):
+                        if details.get(sid_key):
+                            self.parent.history_text.insert(tk.END, f"  - {sid_label} {self._format_sid_list(details[sid_key])}\n")
                     
                     # Show SID range changes
                     original_sid_range = details.get('original_sid_range')
@@ -10984,7 +10985,7 @@ Would you like to run a complete analysis?"""
                             rules_before = details.get('rules_before', '?')
                             rules_after = details.get('rules_after', '?')
                             rule_word = "rule" if count == 1 else "rules"
-                            self.parent.history_text.insert(tk.END, f"[Advanced Editor] Added {count} {rule_word} | Total: {rules_before} → {rules_after} rules\n")
+                            self.parent.history_text.insert(tk.END, f"[Advanced Editor] Added {count} {rule_word}{self._advanced_editor_sids_text(details, 'added')} | Total: {rules_before} → {rules_after} rules\n")
                         elif action == 'advanced_editor_rules_deleted':
                             count = details.get('count', '?')
                             rules_before = details.get('rules_before', '?')
@@ -10998,9 +10999,9 @@ Would you like to run a complete analysis?"""
                             rule_word = "rule" if count == 1 else "rules"
                             # Only show arrow notation if counts differ (for consistency)
                             if rules_before == rules_after:
-                                self.parent.history_text.insert(tk.END, f"[Advanced Editor] Modified {count} {rule_word} | Total: {rules_after} rules\n")
+                                self.parent.history_text.insert(tk.END, f"[Advanced Editor] Modified {count} {rule_word}{self._advanced_editor_sids_text(details, 'modified')} | Total: {rules_after} rules\n")
                             else:
-                                self.parent.history_text.insert(tk.END, f"[Advanced Editor] Modified {count} {rule_word} | Total: {rules_before} → {rules_after} rules\n")
+                                self.parent.history_text.insert(tk.END, f"[Advanced Editor] Modified {count} {rule_word}{self._advanced_editor_sids_text(details, 'modified')} | Total: {rules_before} → {rules_after} rules\n")
                         elif action == 'advanced_editor_bulk_changes':
                             rules_before = details.get('rules_before', '?')
                             rules_after = details.get('rules_after', '?')
@@ -11018,6 +11019,9 @@ Would you like to run a complete analysis?"""
                                 self.parent.history_text.insert(tk.END, f"  - Deleted: {rules_deleted} rules\n")
                             if rules_modified > 0:
                                 self.parent.history_text.insert(tk.END, f"  - Modified: {rules_modified} rules\n")
+                            for sid_key, sid_label in (('added_sids', 'Added'), ('modified_sids', 'Modified')):
+                                if details.get(sid_key):
+                                    self.parent.history_text.insert(tk.END, f"  - {sid_label} {self._format_sid_list(details[sid_key])}\n")
                             
                             # Show SID range changes
                             original_sid_range = details.get('original_sid_range')
@@ -11312,14 +11316,26 @@ Would you like to run a complete analysis?"""
         except Exception as e:
             messagebox.showerror("Select All Error", f"Failed to select all text: {str(e)}")
     
+    def _network_tooltip_text(self, var, examples):
+        """Build tooltip text for a network field: examples plus the full current
+        value when it is long enough to be cut off in the entry box."""
+        import textwrap
+        value = var.get().strip()
+        if len(value) > 30:
+            wrapped = "\n".join(textwrap.wrap(value, 70))
+            return "Current value:\n" + wrapped + "\n\n" + examples
+        return examples
+
     def create_tooltip(self, widget, text):
-        """Create a tooltip for a widget"""
+        """Create a tooltip for a widget. text may be a string or a callable
+        returning a string (evaluated each time the tooltip is shown)."""
         def show_tooltip(event):
+            tip_text = text() if callable(text) else text
             tooltip = tk.Toplevel()
             tooltip.wm_overrideredirect(True)
             tooltip.wm_geometry(f"+{event.x_root + 10}+{event.y_root + 10}")
             
-            label = tk.Label(tooltip, text=text, background="lightyellow", 
+            label = tk.Label(tooltip, text=tip_text, background="lightyellow", justify=tk.LEFT, 
                            relief="solid", borderwidth=1, font=("TkDefaultFont", 9))
             label.pack()
             
@@ -13509,8 +13525,8 @@ Would you like to run a complete analysis?"""
         if stats.get('last_hit_days') is not None:
             stat_items.append(("Last Hit:", f"{stats['last_hit_days']} days ago"))
         
-        if stats.get('days_in_production') is not None:
-            stat_items.append(("Age of Rule:", f"{stats['days_in_production']} days"))
+        if stats.get('days_in_production') is not None or _deployment_age.is_not_deployed(stats):
+            stat_items.append(("Age of Rule:", _deployment_age.format_age(stats, " days")))
         
         for label, value in stat_items:
             row = ttk.Frame(stats_frame)
@@ -13637,8 +13653,8 @@ Would you like to run a complete analysis?"""
         
         stat_items = [("Total Hits:", "0")]
         self._insert_logged_hits(stat_items, rule_stat, "Logged Hits:")
-        if days is not None:
-            stat_items.append(("Age of Rule:", f"{days} days"))
+        if days is not None or _deployment_age.is_not_deployed(rule_stat):
+            stat_items.append(("Age of Rule:", _deployment_age.format_age(rule_stat, " days")))
         
         for label, value in stat_items:
             row = ttk.Frame(stats_frame)
@@ -13650,9 +13666,10 @@ Would you like to run a complete analysis?"""
         
         # Determine confidence level
         min_days = analysis_results.get('min_days_in_production', 14)
-        if days is None:
+        bucket = _deployment_age.unused_bucket(rule_stat, min_days)
+        if bucket == 'unknown':
             category_text = "Category: Unused (Never Observed) ℹ️"
-        elif days >= min_days:
+        elif bucket == 'confirmed':
             category_text = "Category: Unused (Confirmed) ✓"
         else:
             category_text = "Category: Unused (Recently Deployed) ⚠️"
@@ -13919,9 +13936,10 @@ Would you like to run a complete analysis?"""
                 'category': stats.get('category', 'unknown'),
                 'days_in_production': stats.get('days_in_production'),
                 'last_modified': stats['last_modified'].isoformat() if stats.get('last_modified') and hasattr(stats['last_modified'], 'isoformat') else None,
-                'days_since_last_modified': stats.get('days_since_last_modified')
+                'days_since_last_modified': stats.get('days_since_last_modified'),
+                'deploy_status': stats.get('deploy_status'),
+                'edited_since_export': bool(stats.get('edited_since_export'))
             }
-        
         # Pass rules with lines that did not take effect (release 2.15.1)
         for sid, stats in results.get('sid_stats', {}).items():
             if stats.get('overridden_hits'):
@@ -13997,7 +14015,11 @@ Would you like to run a complete analysis?"""
             str(k): v.isoformat() if v is not None else None
             for k, v in local_file_last_modified.items()
         }
-
+        # Local file deployment facts (SID -> {'production'|'test': info})
+        serialized['local_file_deploy_info'] = {
+            str(k): {mode: _deployment_age.info_to_json(info) for mode, info in v.items()}
+            for k, v in (results.get('local_file_deploy_info') or {}).items()
+        }
         return serialized
     
     def load_stats_from_file(self, stats_filename):
@@ -14094,9 +14116,10 @@ Would you like to run a complete analysis?"""
                 'category': stats.get('category', 'unknown'),
                 'days_in_production': stats.get('days_in_production'),
                 'last_modified': datetime.fromisoformat(stats['last_modified']) if stats.get('last_modified') else None,
-                'days_since_last_modified': stats.get('days_since_last_modified')
+                'days_since_last_modified': stats.get('days_since_last_modified'),
+                'deploy_status': stats.get('deploy_status'),
+                'edited_since_export': bool(stats.get('edited_since_export'))
             }
-        
         # Files saved before 2.15.1 have no logged_hits, overridden_hits or shadowed_sids
         for sid_str, stats in stats_data.get('sid_stats', {}).items():
             if stats.get('overridden_hits'):
@@ -14184,6 +14207,12 @@ Would you like to run a complete analysis?"""
                 except (ValueError, TypeError):
                     pass
         results['local_file_last_modified'] = local_file_last_modified
+        # Local file deployment facts (absent in files saved before 2.15.5)
+        results['local_file_deploy_info'] = {
+            int(sid_str): {mode: _deployment_age.info_from_json(info)
+                           for mode, info in (per_mode or {}).items()}
+            for sid_str, per_mode in (stats_data.get('local_file_deploy_info') or {}).items()
+        }
 
         # Attempt to reconstruct local_file_rules_text by re-reading local files from disk
         # This enables rule messages to display when viewing saved results
@@ -15076,23 +15105,90 @@ Would you like to run a complete analysis?"""
                 results.append(("✗", f"Network Firewall test failed: {error_str[:50]}"))
 
     def _probe_analyze_policy(self, results, region):
+        """Test every read-only action Review Firewall Policy uses (including
+        the rule-group reads it shares with Rule Group Direct Import).
+
+        Each action is tested on its own so one missing permission does not
+        hide the others. ListFirewalls / DescribeFirewall / ec2:DescribeVpcs
+        read the AWS default $HOME_NET (the firewall VPC CIDR) for policies
+        that do not set one; without them the review still runs and its report
+        header says the default could not be read.
+        """
         results.append(("", ""))
         results.append(("", "Network Firewall (Review Firewall Policy):"))
+
+        def _record_error(action, error, impact=""):
+            error_str = str(error)
+            if "AccessDenied" in error_str or "UnauthorizedOperation" in error_str:
+                results.append(("✗", f"{action} - Permission missing{impact}"))
+            else:
+                results.append(("⚠", f"{action} - Test failed: {error_str[:60]}"))
+
         try:
             nfw_client = self._probe_client('network-firewall', region)
-
-            # Test ListFirewallPolicies (read-only). A successful call alone is
-            # sufficient to verify Review Firewall Policy access.
-            response = nfw_client.list_firewall_policies(MaxResults=5)
-            policy_count = len(response.get('FirewallPolicies', []))
-            results.append(("✓", "network-firewall:ListFirewallPolicies - Verified"))
-            results.append(("✓", f"Found {policy_count} firewall policy(ies) in this Region"))
         except Exception as e:
-            error_str = str(e)
-            if "AccessDenied" in error_str:
-                results.append(("✗", f"Review Firewall Policy permissions missing: {error_str[:120]}"))
-            else:
-                results.append(("✗", f"Review Firewall Policy test failed: {error_str[:50]}"))
+            results.append(("✗", f"Review Firewall Policy test failed: {str(e)[:50]}"))
+            return
+
+        # ListFirewallPolicies, then DescribeFirewallPolicy on the first policy.
+        policies = []
+        try:
+            response = nfw_client.list_firewall_policies(MaxResults=5)
+            policies = response.get('FirewallPolicies', [])
+            results.append(("✓", "network-firewall:ListFirewallPolicies - Verified"))
+            results.append(("✓", f"Found {len(policies)} firewall policy(ies) in this Region"))
+        except Exception as e:
+            _record_error("network-firewall:ListFirewallPolicies", e)
+        if policies:
+            try:
+                nfw_client.describe_firewall_policy(FirewallPolicyArn=policies[0]['Arn'])
+                results.append(("✓", "network-firewall:DescribeFirewallPolicy - Verified"))
+            except Exception as e:
+                _record_error("network-firewall:DescribeFirewallPolicy", e)
+        else:
+            results.append(("ℹ", "No firewall policies to test DescribeFirewallPolicy (0 in Region)"))
+
+        # Rule-group reads: classify the policy's groups (ACCOUNT scope) and
+        # fetch a customer group.
+        rule_groups = []
+        try:
+            response = nfw_client.list_rule_groups(Scope='ACCOUNT', Type='STATEFUL', MaxResults=5)
+            rule_groups = response.get('RuleGroups', [])
+            results.append(("✓", "network-firewall:ListRuleGroups - Verified"))
+        except Exception as e:
+            _record_error("network-firewall:ListRuleGroups", e)
+        if rule_groups:
+            try:
+                nfw_client.describe_rule_group(RuleGroupArn=rule_groups[0]['Arn'], Type='STATEFUL')
+                results.append(("✓", "network-firewall:DescribeRuleGroup - Verified"))
+            except Exception as e:
+                _record_error("network-firewall:DescribeRuleGroup", e)
+        else:
+            results.append(("ℹ", "No rule groups to test DescribeRuleGroup (0 in account)"))
+
+        # Default $HOME_NET lookup: firewalls using a policy and their VPC CIDRs.
+        default_impact = " (the default $HOME_NET, the firewall VPC CIDR, cannot be read)"
+        firewalls = []
+        try:
+            response = nfw_client.list_firewalls(MaxResults=5)
+            firewalls = response.get('Firewalls', [])
+            results.append(("✓", "network-firewall:ListFirewalls - Verified"))
+        except Exception as e:
+            _record_error("network-firewall:ListFirewalls", e, default_impact)
+        if firewalls:
+            try:
+                nfw_client.describe_firewall(FirewallArn=firewalls[0]['FirewallArn'])
+                results.append(("✓", "network-firewall:DescribeFirewall - Verified"))
+            except Exception as e:
+                _record_error("network-firewall:DescribeFirewall", e, default_impact)
+        else:
+            results.append(("ℹ", "No firewalls to test DescribeFirewall (0 in Region)"))
+        try:
+            ec2_client = self._probe_client('ec2', region)
+            ec2_client.describe_vpcs(MaxResults=5)
+            results.append(("✓", "ec2:DescribeVpcs - Verified"))
+        except Exception as e:
+            _record_error("ec2:DescribeVpcs", e, default_impact)
 
     def _probe_rule_group_export(self, results, region):
         results.append(("", ""))
@@ -15413,8 +15509,8 @@ Would you like to run a complete analysis?"""
         if stats.get('last_hit_days') is not None:
             stat_items.append(("Last Hit:", f"{stats['last_hit_days']} days ago"))
         
-        if stats.get('days_in_production') is not None:
-            stat_items.append(("Age of Rule:", f"{stats['days_in_production']} days"))
+        if stats.get('days_in_production') is not None or _deployment_age.is_not_deployed(stats):
+            stat_items.append(("Age of Rule:", _deployment_age.format_age(stats, " days")))
         
         for label, value in stat_items:
             row = ttk.Frame(stats_frame)
@@ -15514,8 +15610,8 @@ Would you like to run a complete analysis?"""
         
         stat_items = [("Total Hits:", "0")]
         self._insert_logged_hits(stat_items, rule_stat, "Logged Hits:")
-        if days is not None:
-            stat_items.append(("Age of Rule:", f"{days} days"))
+        if days is not None or _deployment_age.is_not_deployed(rule_stat):
+            stat_items.append(("Age of Rule:", _deployment_age.format_age(rule_stat, " days")))
         
         for label, value in stat_items:
             row = ttk.Frame(stats_frame)
@@ -15527,13 +15623,14 @@ Would you like to run a complete analysis?"""
         
         # Determine confidence level
         min_days = analysis_results.get('min_days_in_production', 14)
-        if days is None:
+        bucket = _deployment_age.unused_bucket(rule_stat, min_days)
+        if bucket == 'unknown':
             category_text = "Category: Unused (Unknown Age) ℹ️"
             interpretation = (
                 "ℹ️ Rule has not triggered in analysis period.\n"
                 "   Manual review recommended (unknown age)."
             )
-        elif days >= min_days:
+        elif bucket == 'confirmed':
             category_text = "Category: Unused (Confirmed) ✓"
             interpretation = (
                 "ℹ️ Rule has not triggered in analysis period.\n"
@@ -15545,7 +15642,11 @@ Would you like to run a complete analysis?"""
                 "ℹ️ Rule has not triggered yet.\n"
                 f"   Too new to judge (<{min_days} days old)."
             )
-
+        if _deployment_age.is_not_deployed(rule_stat):
+            interpretation = (
+                "ℹ Rule was added after the last export.\n"
+                "   It is not in AWS yet, so it cannot have hits."
+            )
         if rule_stat.get('category') == 'shadowed':
             category_text = "Category: Shadowed"
             interpretation = (

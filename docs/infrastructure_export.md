@@ -15,12 +15,13 @@ The tool generates AWS Network Firewall resources in three formats: **Terraform 
 2. **Select "AWS Network Firewall (Direct Deploy)"**
 3. **Optional: Check "Export for testing (no blocking)"** - Deploy a copy that logs what each rule would do without blocking (see [Test Mode](#test-mode-no-blocking-works-with-all-export-formats))
 4. **Optional: Run Analyzer** - Pre-validate rules before deployment
-5. **Click Continue** - Configure deployment settings
-6. **AWS Configuration Dialog:**
+5. **Optional: Rule group capacity** - Raise it if the rule group will grow (see [Rule Group Capacity](#rule-group-capacity))
+6. **Click Continue** - Configure deployment settings
+7. **AWS Configuration Dialog:**
    - Rule group name (auto-sanitized from filename)
    - Real-time validation (AWS naming requirements)
    - Deployment summary (rules count, capacity, mode, region)
-7. **Click Deploy** - Direct deployment to AWS Network Firewall
+8. **Click Deploy** - Direct deployment to AWS Network Firewall
 
 **Smart Name Handling:**
 - Auto-sanitizes current filename for AWS compliance
@@ -38,7 +39,9 @@ The tool generates AWS Network Firewall resources in three formats: **Terraform 
   - Format detection (Standard 5-tuple vs Suricata)
   - Firewall associations (CRITICAL if attached)
   - Format conversion notice (if converting to Suricata)
+  - When the capacity you entered differs from the existing one: for a group in a firewall policy, a note that its capacity stays as it is; for a group in no policy, an option to delete it first and create it again with the new capacity
 - User must confirm before overwriting
+- If the rules don't fit the existing group's capacity, the deploy stops before calling AWS and says so
 
 **Pre-Deployment Options:**
 - **Test Mode:** Export for testing (no blocking), same as the other exports. Direct Deploy includes the same warning comments in the rule group
@@ -49,7 +52,7 @@ The tool generates AWS Network Firewall resources in three formats: **Terraform 
   - Helps catch issues before deployment
 
 **Deployment Details:**
-- Automatically calculated capacity
+- Capacity from the Export Options window (used when the rule group is created)
 - Shows target AWS region
 - Preserves all variables (IPSets, PortSets, ReferenceSets)
 - Uses STRICT_ORDER rule evaluation
@@ -72,7 +75,7 @@ The tool generates AWS Network Firewall resources in three formats: **Terraform 
 **Requirements:**
 - boto3 installed: `pip install boto3`
 - AWS credentials configured
-- IAM permissions: `CreateRuleGroup`, `UpdateRuleGroup`, `DescribeRuleGroup`
+- IAM permissions: `DescribeRuleGroup`, `CreateRuleGroup`, `UpdateRuleGroup`, `TagResource`, and `DeleteRuleGroup` (only for the delete-and-recreate option)
 - See **Help > AWS Setup** for the complete setup guide
 
 ## Test Mode (No Blocking) (Works with ALL export formats)
@@ -166,10 +169,26 @@ In test mode, `reject` on an unsupported protocol isn't flagged, because drop an
 
 For the full list of checks, see [Rule Validation in the README](../README.md#rule-validation-new-in-v2120).
 
+## Rule Group Capacity
+
+AWS Network Firewall sets a rule group's capacity when the group is created, and it can't be changed afterward. Each rule uses one unit, and the maximum is 30,000.
+
+The **Rule group capacity** box in the Export Options window sets the value for all three formats. It starts at the number of rules as exported (in test mode, including the rules test mode adds) plus 100, and it follows the test-mode options until you type your own value. Continue is refused, with the window left open, when the value is not a whole number, is lower than the number of rules, or is higher than 30,000.
+
+**Direct Deploy:**
+- **New rule group**: created with the capacity you entered.
+- **Existing rule group**: an update keeps the group's current capacity. If the rules no longer fit, the deploy stops before calling AWS and gives the capacity and the rule count.
+- **Existing rule group in no firewall policy**: when the capacity you entered differs, the overwrite warning offers **Delete the existing rule group first, then create it with capacity N**. It is off by default. The app deletes the group, waits until AWS reports it gone (usually about two minutes, at most five), then creates it with the same name, so the ARN stays the same. The new group gets only the tags from your file. If the create fails after the delete, the message says so; deploy again to create it.
+- **Change history** records the capacity the rule group really has.
+
+**Terraform and CloudFormation:** the template uses the capacity you entered. Because capacity can't change in place, re-exporting a template with a different capacity for a rule group that already exists replaces it in Terraform (which can't finish while a firewall policy uses the group), and makes a CloudFormation stack update fail. Keep the same value when you re-export for an existing rule group.
+
+To change the capacity of a rule group deployed with CloudFormation that is not attached to a firewall policy, first delete the existing stack, then deploy the new template as a new stack.
+
 ## Export Features
 
 **What's Included (All Formats):**
-- **Dynamic Capacity**: Auto-calculated from rule count
+- **Capacity**: Set in the Export Options window; defaults to the rule count plus 100 (see [Rule Group Capacity](#rule-group-capacity))
 - **Variable Integration**: IP sets, port sets, reference sets
 - **STRICT_ORDER**: Configured automatically
 - **Version Info**: Generator version in metadata

@@ -315,13 +315,13 @@ under the others, and unchecking anywhere clears it everywhere.
       "value": "CN",
       "label": "China",
       "region": "Asia",
-      "regions": ["Asia", "ITAR Countries"]
+      "regions": ["Asia", "Example Group"]
     },
     {
       "value": "RU",
       "label": "Russia",
       "region": "Europe",
-      "regions": ["Europe", "ITAR Countries"]
+      "regions": ["Europe", "Example Group"]
     },
     {
       "value": "JP",
@@ -341,12 +341,12 @@ under the others, and unchecking anywhere clears it everywhere.
   `regions` takes precedence over `region` for grouping. Keep the original `region`
   value in the list (and on the option) so behavior is unchanged if `regions` is
   ever removed. Example: China is `"region": "Asia"` with
-  `"regions": ["Asia", "ITAR Countries"]`, so it appears under both **Asia** and
-  **ITAR Countries**.
+  `"regions": ["Asia", "Example Group"]`, so it appears under both **Asia** and
+  **Example Group**.
 
 **The Region dropdown is data-driven.** The dropdown is built from the groups found
 across all country options: the six known geographic regions appear first (in the
-order below), and any other groups (for example `ITAR Countries`) are appended
+order below), and any other groups (for example `Example Group`) are appended
 afterward, sorted alphabetically. **A new group can therefore be added entirely from
 this JSON file** — tag the relevant countries with the new group name in their
 `regions` list, and it appears in the dropdown automatically, with no code change.
@@ -360,8 +360,9 @@ this JSON file** — tag the relevant countries with the new group name in their
 - Oceania
 
 **Overlay groups** (appended after the geographic regions, alphabetically):
-- `ITAR Countries` — the set of ITAR-restricted destinations. Each member country
-  is also listed under its geographic region via the `regions` field.
+- None in the shipped template. A group you add this way is listed after the
+  geographic regions, and each member country also stays under its geographic region
+  via the `regions` field.
 
 ### 6. Checkbox (`type: "checkbox"`)
 

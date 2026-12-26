@@ -20,7 +20,7 @@ import os
 import re
 from dataclasses import dataclass, field
 
-from src.core.aws_rule_constraints import is_reject_allowed
+from src.core.aws_rule_constraints import is_reject_allowed, is_syn_only_without_direction
 from src.core.category_protocols import is_category_protocol_allowed
 from src.core.rule_options import (split_options_lossless, has_quoted_semicolon,
                                    quoted_regions, in_quoted_region)
@@ -90,6 +90,7 @@ CODE_SCOPE = {
     "R53_DOMAIN_EMPTY": RULE_LOCAL,
     "R53_DOMAIN_INVALID": RULE_LOCAL,
     "REJECT_UNSUPPORTED_PROTOCOL": RULE_LOCAL,
+    "SYN_ONLY_NO_DIRECTION": RULE_LOCAL,
     "IP_REFERENCE_IN_GROUP": RULE_LOCAL,
     "GID_NOT_ALLOWED": RULE_LOCAL,
     "APP_LAYER_PROTOCOL_REDUNDANT": RULE_LOCAL,
@@ -629,6 +630,11 @@ class RuleValidator:
                     line_num=line_num,
                 ))
 
+        # Header check: a SYN-only rule without a flow direction, which AWS
+        # rejects at CreateRuleGroup (flow-tester-v2 Requirement 9), right
+        # after the reject check
+        findings.extend(self._check_syn_only_without_direction(line, line_stripped, line_num))
+
         # Header check: IP set reference inside a network group (R13.2),
         # alongside (after) the reject check
         findings.extend(self._check_ip_reference_in_group(token_positions))
@@ -637,6 +643,32 @@ class RuleValidator:
             for f in findings:
                 f.line_num = line_num
         return findings
+
+    @staticmethod
+    def _check_syn_only_without_direction(line, line_stripped, line_num):
+        """SYN_ONLY_NO_DIRECTION, positioned on the flags statement.
+
+        Uses the shared predicate is_syn_only_without_direction() so the
+        editors and Test Flow apply one rule.
+        """
+        from src.core.suricata_rule import SuricataRule
+        try:
+            parsed = SuricataRule.from_string(line_stripped)
+        except Exception:
+            return []
+        if parsed is None or not is_syn_only_without_direction(parsed):
+            return []
+        start, end = -1, -1
+        for s_start, s_end in _option_statements(line):
+            statement = line[s_start:s_end]
+            colon = statement.find(':')
+            if colon != -1 and statement[:colon].strip().lower() == 'flags':
+                offset = len(statement) - len(statement.lstrip())
+                start = s_start + offset
+                end = s_start + len(statement.rstrip())
+                break
+        return [make_finding("SYN_ONLY_NO_DIRECTION", start, end, keyword="flags",
+                             line_num=line_num)]
 
     def errors_for_rule(self, line):
         """ERROR findings with scope RULE_LOCAL for one rule line.

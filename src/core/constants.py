@@ -22,6 +22,7 @@ class SuricataConstants:
     
     # Rule capacity settings
     CAPACITY_BUFFER = 100  # Buffer added to actual rule count for AWS exports
+    MAX_RULE_GROUP_CAPACITY = 30000  # AWS maximum capacity for one stateful rule group
     
     # Network and port validation
     SUPPORTED_PROTOCOLS = ["dcerpc", "dhcp", "dns", "ftp", "http", "http2", "icmp", "ikev2", "imap", "ip", "krb5", "msn", "ntp", "quic", "smb", "smtp", "ssh", "tcp", "tftp", "tls", "udp"]

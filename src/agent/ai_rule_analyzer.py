@@ -823,20 +823,27 @@ class AIRuleAnalyzer:
             "threshold usage\n"
             "4. AWS NFW Advice: Strict ordering assumptions, HOME_NET scope, "
             "flowbits coordination, TCP handshake pass rule, rule type "
-            "processing order interactions"
+            "and file order interactions"
         )
 
-        # --- Rule type processing order context ---
+        # --- Rule type context (AWS Network Firewall, live-verified) ---
         parts.append(
-            "\nRULE TYPE PROCESSING ORDER CONTEXT:\n"
-            "Suricata processes rules in this internal order regardless "
-            "of file position:\n"
-            "DEONLY \u2192 IPONLY \u2192 LIKE_IPONLY \u2192 PDONLY \u2192 PKT "
-            "\u2192 PKT_STREAM \u2192 STREAM \u2192 APPLAYER \u2192 APP_TX\n"
-            "An IPONLY pass rule will execute before an APP_TX reject rule "
-            "even if the pass rule appears later in the file. Evaluate "
-            "whether the rule type distribution creates unintended "
-            "processing order interactions."
+            "\nRULE TYPE CONTEXT (AWS Network Firewall, strict order):\n"
+            "Every packet is checked against the rules in file order; the rule "
+            "type never moves a rule up or down. The type decides when a rule "
+            "can match and whether its action covers only the packet it "
+            "matched (packet scope: PKT, DEONLY) or the whole flow (flow "
+            "scope: the other types). IPONLY rules are checked only on the "
+            "first packet in each direction, so an IP-only drop blocks a flow "
+            "before any application data exists, wherever it sits relative to "
+            "application-layer rules. A tcp drop with no 'established' flow "
+            "option, or a geoip drop, matches the handshake packets, so it "
+            "also blocks before application-layer rules can match. On the "
+            "packet that carries the application data, file order decides "
+            "between packet rules and application-layer rules. A packet-scope "
+            "pass covers only the packets it matches; if another rule drops "
+            "the replies, the connection fails. Evaluate whether the rule "
+            "types and the file order create unintended interactions."
         )
 
         # --- AWS Network Firewall engine clarifications ---

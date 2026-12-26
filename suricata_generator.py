@@ -12,6 +12,7 @@ from src.analysis.rule_analyzer import RuleAnalyzer
 from src.managers.file_manager import FileManager
 from src.managers import test_mode_export
 from src.managers.test_mode_export import convert_for_test_mode
+from src.managers import rule_group_capacity
 from src.importers.domain_importer import DomainImporter
 from src.importers.stateful_rule_importer import StatefulRuleImporter
 from src.importers.palo_alto_importer import PaloAltoImporter
@@ -3766,6 +3767,9 @@ class SuricataRuleGenerator:
         test_mode = export_options['test_mode']  # True or False
         default_drop = bool(test_mode and export_options.get('default_drop', False))
         run_analyzer = export_options.get('run_analyzer', False)  # True or False
+        # Validated in the Export Options window (whole number, at least the
+        # rule count, at most the AWS maximum).
+        capacity = export_options.get('capacity')
 
         # STEP 1.2: A test-mode conversion error (reserved flowbit name,
         # tag-like message, no free SIDs) stops the export before any file
@@ -3862,7 +3866,7 @@ class SuricataRuleGenerator:
         # STEP 2: Handle AWS export format separately
         if export_format == 'aws':
             # Show AWS configuration dialog
-            self.show_aws_rule_group_config_dialog(test_mode, default_drop)
+            self.show_aws_rule_group_config_dialog(test_mode, default_drop, capacity)
             return
         
         # STEP 2.5: Prompt for the rule group name to embed in the IaC template
@@ -3870,7 +3874,7 @@ class SuricataRuleGenerator:
         # (filename-based suggestion + AWS-name validation) without the region
         # selector or Help button. Cancelling aborts the export.
         rule_group_name = self.show_iac_rule_group_name_dialog(
-            export_format, test_mode, default_drop)
+            export_format, test_mode, default_drop, capacity=capacity)
         if not rule_group_name:
             return  # User cancelled
         
@@ -3965,12 +3969,14 @@ class SuricataRuleGenerator:
                 if export_format == "terraform":
                     content = self.file_manager.generate_terraform_template(
                         self.rules, self.variables, self.tags, test_mode=test_mode,
-                        default_drop=default_drop, rule_group_name=rule_group_name
+                        default_drop=default_drop, rule_group_name=rule_group_name,
+                        capacity=capacity
                     )
                 else:  # cloudformation
                     content = self.file_manager.generate_cloudformation_template(
                         self.rules, self.variables, self.tags, test_mode=test_mode,
-                        default_drop=default_drop, rule_group_name=rule_group_name
+                        default_drop=default_drop, rule_group_name=rule_group_name,
+                        capacity=capacity
                     )
             except ValueError as e:
                 messagebox.showerror("Reference-Type Exclusivity Violation", str(e))
@@ -4054,6 +4060,9 @@ class SuricataRuleGenerator:
                                           if not getattr(r, 'is_comment', False) 
                                           and not getattr(r, 'is_blank', False)])
                     }
+                    # Capacity written to the template (Req 10.3)
+                    if capacity is not None:
+                        export_details['capacity'] = capacity
                     if test_mode:
                         export_details['precedence_simulation'] = True
                         export_details['default_drop_emulation'] = default_drop
@@ -4088,8 +4097,9 @@ class SuricataRuleGenerator:
         
         Returns:
             dict: {'format': 'terraform'|'cloudformation'|'aws', 'test_mode': bool,
-                   'default_drop': bool, 'run_analyzer': bool}
-            or None if cancelled
+                   'default_drop': bool, 'run_analyzer': bool, 'capacity': int}
+            or None if cancelled. 'capacity' is the validated rule group
+            capacity from the "Rule group capacity" box.
         """
         dialog = tk.Toplevel(self.root)
         dialog.title("Export Options")
@@ -4189,6 +4199,40 @@ class SuricataRuleGenerator:
         )
         analyzer_info_label.pack(anchor=tk.W, padx=40, pady=(2, 0))
         
+        # Rule group capacity (fixed by AWS when the group is created). The
+        # default follows the options until the user edits the box.
+        def current_rule_count():
+            test_mode = test_mode_var.get()
+            return rule_group_capacity.export_rule_count(
+                self.rules, test_mode, bool(test_mode and default_drop_var.get()))
+        
+        capacity_frame = ttk.Frame(main_frame)
+        capacity_frame.pack(anchor=tk.W, padx=20, pady=(8, 0))
+        ttk.Label(capacity_frame, text="Rule group capacity:").pack(side=tk.LEFT)
+        capacity_var = tk.StringVar(
+            value=str(rule_group_capacity.default_capacity(
+                rule_group_capacity.export_rule_count(self.rules, False, False))))
+        ttk.Entry(capacity_frame, textvariable=capacity_var, width=10).pack(
+            side=tk.LEFT, padx=(5, 0))
+        
+        capacity_user_edited = [False]
+        capacity_setting = [False]
+        
+        def on_capacity_write(*args):
+            if not capacity_setting[0]:
+                capacity_user_edited[0] = True
+        
+        capacity_var.trace_add('write', on_capacity_write)
+        
+        def refresh_default_capacity():
+            if capacity_user_edited[0]:
+                return
+            capacity_setting[0] = True
+            try:
+                capacity_var.set(str(rule_group_capacity.default_capacity(current_rule_count())))
+            finally:
+                capacity_setting[0] = False
+        
         # Preview frame (shows when test mode checked)
         preview_frame = ttk.LabelFrame(main_frame, text="Preview (first rules as exported)")
         preview_text = tk.Text(preview_frame, height=4, wrap=tk.NONE, 
@@ -4254,6 +4298,7 @@ class SuricataRuleGenerator:
                 default_drop_frame.pack_forget()
                 preview_frame.pack_forget()
                 disclaimer_frame.pack_forget()
+            refresh_default_capacity()
             fit_dialog()
         
         def update_preview():
@@ -4268,6 +4313,7 @@ class SuricataRuleGenerator:
         def on_default_drop_change():
             if test_mode_var.get():
                 update_preview()
+            refresh_default_capacity()
         
         test_mode_var.trace_add('write', lambda *args: on_test_mode_change())
         default_drop_var.trace_add('write', lambda *args: on_default_drop_change())
@@ -4277,11 +4323,23 @@ class SuricataRuleGenerator:
         
         def on_continue():
             test_mode = test_mode_var.get()
+            capacity, capacity_error = rule_group_capacity.validate_capacity(
+                capacity_var.get(), current_rule_count())
+            if capacity_error:
+                messagebox.showerror("Invalid Capacity", capacity_error, parent=dialog)
+                # The popup took the grab; give it back and keep the window open.
+                try:
+                    if dialog.winfo_exists():
+                        dialog.grab_set()
+                except tk.TclError:
+                    pass
+                return
             result[0] = {
                 'format': format_var.get(),
                 'test_mode': test_mode,
                 'default_drop': bool(test_mode and default_drop_var.get()),
-                'run_analyzer': run_analyzer_var.get()
+                'run_analyzer': run_analyzer_var.get(),
+                'capacity': capacity
             }
             dialog.destroy()
         
@@ -4292,6 +4350,14 @@ class SuricataRuleGenerator:
                   command=on_continue, width=10).pack(side=tk.LEFT, padx=5)
         ttk.Button(button_frame, text="Cancel", 
                   command=dialog.destroy, width=10).pack(side=tk.LEFT, padx=5)
+        
+        # Open at content size (the capacity row needs more than the old
+        # fixed height) and keep the buttons visible when resized smaller.
+        fit_dialog()
+        try:
+            dialog.minsize(520, dialog.winfo_reqheight())
+        except tk.TclError:
+            pass
         
         dialog.wait_window()
         return result[0]
@@ -4470,7 +4536,8 @@ class SuricataRuleGenerator:
         return self.file_manager.find_undefined_variables(self.rules, self.variables)
     
     def show_iac_rule_group_name_dialog(self, export_format: str, test_mode: bool,
-                                        default_drop: bool = False) -> Optional[str]:
+                                        default_drop: bool = False,
+                                        capacity: Optional[int] = None) -> Optional[str]:
         """Prompt for the rule group name to embed in a Terraform/CloudFormation export.
 
         Mirrors the name section of the Direct Deploy dialog (filename-based
@@ -4486,6 +4553,7 @@ class SuricataRuleGenerator:
             export_format: 'terraform' or 'cloudformation' (used in the title).
             test_mode: If True, seed the name with a '-test' suffix.
             default_drop: Test mode with the default drop emulation (summary).
+            capacity: Capacity chosen in Export Options (summary line).
 
         Returns:
             The chosen AWS-compliant rule group name, or None if cancelled.
@@ -4573,7 +4641,8 @@ class SuricataRuleGenerator:
         summary_frame.pack(fill=tk.X, pady=(0, 5))
 
         summary_text = "\n".join(
-            "\u2022 " + line for line in self._export_summary_lines(test_mode, default_drop))
+            "\u2022 " + line for line in self._export_summary_lines(
+                test_mode, default_drop, capacity))
         ttk.Label(summary_frame, text=summary_text, font=("TkDefaultFont", 9),
                   justify=tk.LEFT).pack(anchor=tk.W, padx=10, pady=10)
 
@@ -4616,12 +4685,15 @@ class SuricataRuleGenerator:
         dialog.wait_window()
         return result[0]
     
-    def show_aws_rule_group_config_dialog(self, test_mode: bool, default_drop: bool = False):
+    def show_aws_rule_group_config_dialog(self, test_mode: bool, default_drop: bool = False,
+                                          capacity: Optional[int] = None):
         """Show AWS configuration dialog with pre-validation
         
         Args:
             test_mode: True if test mode export, False for production
             default_drop: Test mode with the default drop emulation
+            capacity: Capacity chosen in Export Options, used when the rule
+                group is created
         """
         # Check for unsaved changes and prompt to save
         if self.modified:
@@ -4774,7 +4846,7 @@ class SuricataRuleGenerator:
         summary_frame.pack(fill=tk.X, pady=(0, 15))
         
         # Calculate statistics (test mode: the converted rules, Added_Rules included)
-        summary_lines = self._export_summary_lines(test_mode, default_drop)
+        summary_lines = self._export_summary_lines(test_mode, default_drop, capacity)
         mode_text = test_mode_export.MODE_LABEL if test_mode else "Production"
         
         # Create summary with some values bolded for emphasis
@@ -4912,7 +4984,8 @@ class SuricataRuleGenerator:
                 test_mode,
                 self,
                 selected_region,
-                default_drop=default_drop
+                default_drop=default_drop,
+                capacity=capacity
             )
         
         deploy_button.config(command=on_deploy)
@@ -4943,25 +5016,30 @@ class SuricataRuleGenerator:
         added = 0 if conversion.error else conversion.added_rule_count
         return rule_count, added
 
-    def _export_summary_lines(self, test_mode, default_drop=False):
+    def _export_summary_lines(self, test_mode, default_drop=False, capacity=None):
         """Summary lines (without bullets) for the export/deploy dialogs.
 
-        Capacity counts the rule rows as exported (in test mode the converted
-        rules, Added_Rules included) plus the usual buffer.
+        The capacity line shows the value chosen in Export Options. Without
+        one, it shows the default: the rule rows as exported (in test mode the
+        converted rules, Added_Rules included) plus the usual buffer.
         """
         if not test_mode:
             rule_count = len([r for r in self.rules
                               if not getattr(r, 'is_comment', False)
                               and not getattr(r, 'is_blank', False)])
+            if capacity is None:
+                capacity = rule_count + SuricataConstants.CAPACITY_BUFFER
             return [f"Rules to export: {rule_count}",
                     "Export mode: Production",
-                    f"Capacity required: {rule_count + SuricataConstants.CAPACITY_BUFFER}"]
+                    f"Capacity: {capacity}"]
         rule_count, added = self._test_mode_counts(default_drop)
         rules_text = f"{rule_count} (+ {added} test mode)" if added else f"{rule_count}"
+        if capacity is None:
+            capacity = rule_count + added + SuricataConstants.CAPACITY_BUFFER
         return [f"Rules to export: {rules_text}",
                 f"Export mode: {test_mode_export.MODE_LABEL}",
                 f"Default drop emulation: {'On' if default_drop else 'Off'}",
-                f"Capacity required: {rule_count + added + SuricataConstants.CAPACITY_BUFFER}"]
+                f"Capacity: {capacity}"]
 
     def get_version_number(self) -> str:
         """Get current version number"""
@@ -9596,7 +9674,7 @@ class SuricataRuleGenerator:
                 
                 # Group countries by region. A country may belong to MULTIPLE
                 # groups: if it declares a "regions" list, it is placed under each
-                # (e.g. China under "Asia" AND "ITAR Countries"); otherwise it
+                # (e.g. China under "Asia" AND a custom group); otherwise it
                 # falls back to its single "region" field. Selection state is
                 # shared by country code across all groups (see selected_countries
                 # below), so ticking a country under one group shows it ticked
@@ -9611,7 +9689,7 @@ class SuricataRuleGenerator:
                 
                 # Dropdown groups are DATA-DRIVEN: the known geographic regions come
                 # first in a preferred order, then any other groups found in the
-                # template (e.g. "ITAR Countries") are appended alphabetically. This
+                # template (e.g. a custom group) are appended alphabetically. This
                 # means new groups can be added purely by tagging countries in the
                 # template JSON, with no code change here.
                 _preferred_order = ['Asia', 'Americas', 'Africa', 'Middle East', 'Europe', 'Oceania']

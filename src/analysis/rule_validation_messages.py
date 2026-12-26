@@ -96,6 +96,9 @@ TERSE_TEMPLATES = {
         "or only negated values",
     "REJECT_UNSUPPORTED_PROTOCOL":
         "reject is only valid on tcp, http, tls, smb, dcerpc, ssh, or smtp",
+    "SYN_ONLY_NO_DIRECTION":
+        "AWS Network Firewall rejects flags:S to specific destination ports without a "
+        "flow direction.",
     # Phase 2 (task 16)
     "MIXED_DIRECTION_BUFFERS":
         "{req_kw} (request) and {resp_kw} (response) cannot be used in the same "
@@ -364,6 +367,11 @@ VERBOSE_TEMPLATES = {
         "A leading dot matches the domain and all of its subdomains. Please replace "
         "the asterisk with a leading dot."),
     "REJECT_UNSUPPORTED_PROTOCOL": _verbose_reject_unsupported,
+    "SYN_ONLY_NO_DIRECTION": (
+        "SYN-only Rule Without a Flow Direction",
+        "AWS Network Firewall rejects this rule group: a SYN-only rule (flags:S) sent to "
+        "specific destination ports needs a flow direction. Add flow:to_server (or "
+        "flow:to_client), or set the destination port to any."),
     "APP_LAYER_PROTOCOL_REDUNDANT": _verbose_app_layer_redundant,
     "APP_LAYER_PROTOCOL_CONFLICT": (
         "Conflicting app-layer-protocol Keywords",

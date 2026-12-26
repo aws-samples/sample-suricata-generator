@@ -224,8 +224,13 @@ def warning_comment_block(version):
 # ---------------------------------------------------------------------------
 
 # SIG types whose pass is type-sensitive: a Gate would change its scope.
+# SIG_TYPE_APPLAYER passes are gated: on AWS Network Firewall a flowbits gate
+# keeps an application-protocol pass flow-scoped, and the gate is needed so a
+# pass that production never reaches (after a handshake drop) is not logged in
+# the test run (verified live). SIG_TYPE_PDONLY passes stay ungated: a gate
+# (flowbits:isnotset) would turn a protocol-detection rule into a packet rule.
 _UNGATED_PASS_TYPES = frozenset([
-    'SIG_TYPE_IPONLY', 'SIG_TYPE_LIKE_IPONLY', 'SIG_TYPE_APPLAYER', 'SIG_TYPE_PDONLY',
+    'SIG_TYPE_IPONLY', 'SIG_TYPE_LIKE_IPONLY', 'SIG_TYPE_PDONLY',
 ])
 # SIG types whose alert is type-sensitive (its inspection point cannot be kept).
 _UNGATED_ALERT_TYPES = frozenset(['SIG_TYPE_PDONLY'])

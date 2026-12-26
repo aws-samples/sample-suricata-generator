@@ -8,9 +8,10 @@ from this one model, so they can never cover different features.
 Design constraints (see .kiro/specs/iam-feature-selector):
 - Standard library only. No tkinter, no boto3 — so the model and its pure
   assembly functions are fully unit-testable without a display or AWS.
-- At Full_Selection (every feature selected) the assembled policy JSON is
-  byte-for-byte identical to the hand-authored ``AWS_SETUP_IAM_POLICY_JSON``
-  that shipped before this feature (Requirement 8.2), including action ordering.
+- At Full_Selection (every feature selected) the assembled policy JSON, including
+  its action order, is locked by tests/test_iam_feature_model.py. (It started as
+  a byte-for-byte copy of the hand-authored policy that shipped before the
+  feature model; later features have extended it since.)
 
 Ordering note: the canonical action order is defined by ``_ORDERED_ACTIONS``
 below, where each action is tagged with its owning feature. This models one
@@ -73,9 +74,14 @@ _ORDERED_ACTIONS: Tuple[Tuple[str, str], ...] = (
     # Network Firewall rule-group read (Import / Managed analysis)
     ("rg_import", "network-firewall:ListRuleGroups"),
     ("rg_import", "network-firewall:DescribeRuleGroup"),
-    # Network Firewall rule-group write (Export)
+    # Network Firewall rule-group direct export (deploy): the existence and
+    # capacity check, create/update, delete-and-recreate of an unused group,
+    # and the tags sent with every create.
+    ("rg_export", "network-firewall:DescribeRuleGroup"),
     ("rg_export", "network-firewall:CreateRuleGroup"),
     ("rg_export", "network-firewall:UpdateRuleGroup"),
+    ("rg_export", "network-firewall:DeleteRuleGroup"),
+    ("rg_export", "network-firewall:TagResource"),
     # Container Association Manager: container-association actions
     ("container_associations", "network-firewall:ListContainerAssociations"),
     ("container_associations", "network-firewall:DescribeContainerAssociation"),
@@ -176,8 +182,11 @@ FEATURES: Tuple[Feature, ...] = (
             (
                 "Network Firewall (Rule Group Export):",
                 (
+                    "network-firewall:DescribeRuleGroup - Check whether the rule group exists and read its capacity",
                     "network-firewall:CreateRuleGroup - Deploy new rule groups",
                     "network-firewall:UpdateRuleGroup - Overwrite existing rule groups",
+                    "network-firewall:DeleteRuleGroup - Delete an unused rule group before recreating it with a new capacity (only when you choose to)",
+                    "network-firewall:TagResource - Apply tags when a rule group is created",
                 ),
             ),
         ),
@@ -330,8 +339,8 @@ def build_policy_json(ids) -> Optional[str]:
 
     Returns ``None`` when the (resolved) selection contributes no actions, which
     the GUI renders as the "No features selected" message with Copy/Test
-    disabled (Requirement 3.6). At Full_Selection the returned string is
-    byte-for-byte identical to the shipped ``AWS_SETUP_IAM_POLICY_JSON``.
+    disabled (Requirement 3.6). The Full_Selection output is locked by
+    tests/test_iam_feature_model.py.
     """
     actions = selected_actions(ids)
     if not actions:

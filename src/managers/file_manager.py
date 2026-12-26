@@ -29,6 +29,11 @@ from src.analysis.rule_validator import (
 )
 from src.analysis.rule_validation_messages import render_terse
 from src.managers import rule_file_io
+from src.managers.rule_group_capacity import (
+    CHOICE_CANCEL, CHOICE_UPDATE, CHOICE_RECREATE, count_rules,
+    capacity_exceeded_message, is_capacity_exceeded_error,
+    show_capacity_note, show_recreate_option, delete_and_wait,
+)
 from src.managers.test_mode_export import (
     convert_for_test_mode, warning_comment_block, template_description,
     TEMPLATE_DESCRIPTION_PREFIX, RULE_LENGTH_NOTE, MESSAGE_TAG_RE,
@@ -479,7 +484,8 @@ class FileManager:
     def generate_terraform_template(self, rules: List[SuricataRule], variables: dict,
                                    tags: dict = None, test_mode: bool = False,
                                     default_drop: bool = False,
-                                   rule_group_name: str = "suricata-generator-rg") -> str:
+                                   rule_group_name: str = "suricata-generator-rg",
+                                   capacity: Optional[int] = None) -> str:
         """Generate Terraform template for AWS Network Firewall rule group with optional test mode
         
         Args:
@@ -491,6 +497,9 @@ class FileManager:
             rule_group_name: AWS rule group name to embed in the template
                 (resource name/RuleGroupName and the Name tag). Defaults to
                 "suricata-generator-rg" for backward compatibility.
+            capacity: Rule group capacity to write, already validated by the
+                Export Options window. None uses the default: the exported
+                rule count plus CAPACITY_BUFFER.
 
         Raises:
             ValueError: If the variables mix container association and
@@ -513,7 +522,8 @@ class FileManager:
         
         # STEP 2: Calculate capacity using CONVERTED rules
         actual_capacity = len([r for r in export_rules if not getattr(r, 'is_comment', False) and not getattr(r, 'is_blank', False)])
-        capacity = actual_capacity + SuricataConstants.CAPACITY_BUFFER
+        if capacity is None:
+            capacity = actual_capacity + SuricataConstants.CAPACITY_BUFFER
         
         # Rules string: the same builder as build_rules_string (LF line endings,
         # test-mode warning block). AWS Network Firewall requires LF line endings
@@ -644,7 +654,8 @@ EOF
     def generate_cloudformation_template(self, rules: List[SuricataRule], variables: dict,
                                         tags: dict = None, test_mode: bool = False,
                                          default_drop: bool = False,
-                                        rule_group_name: str = "suricata-generator-rg") -> str:
+                                        rule_group_name: str = "suricata-generator-rg",
+                                        capacity: Optional[int] = None) -> str:
         """Generate CloudFormation JSON template for AWS Network Firewall rule group with optional test mode
         
         Args:
@@ -656,6 +667,9 @@ EOF
             rule_group_name: AWS rule group name to embed in the template
                 (resource name/RuleGroupName and the Name tag). Defaults to
                 "suricata-generator-rg" for backward compatibility.
+            capacity: Rule group capacity to write, already validated by the
+                Export Options window. None uses the default: the exported
+                rule count plus CAPACITY_BUFFER.
 
         Raises:
             ValueError: If the variables mix container association and
@@ -678,7 +692,8 @@ EOF
         
         # STEP 2: Calculate capacity using CONVERTED rules
         actual_capacity = len([r for r in export_rules if not getattr(r, 'is_comment', False) and not getattr(r, 'is_blank', False)])
-        capacity = actual_capacity + 100
+        if capacity is None:
+            capacity = actual_capacity + SuricataConstants.CAPACITY_BUFFER
         
         # Rules string: the same builder as build_rules_string (LF line endings,
         # test-mode warning block). AWS Network Firewall requires LF line endings
@@ -1357,7 +1372,8 @@ EOF
     def deploy_to_aws(self, rules: List, variables: dict, tags: dict = None,
                      rule_group_name: str = None, test_mode: bool = False, 
                      parent_app = None, region: str = None,
-                     default_drop: bool = False) -> bool:
+                     default_drop: bool = False,
+                     capacity: Optional[int] = None) -> bool:
         """Deploy rules directly to AWS Network Firewall
         
         Args:
@@ -1369,6 +1385,10 @@ EOF
             default_drop: In test mode, add the default drop emulation
             parent_app: Reference to parent application for progress updates
             region: AWS region to deploy to (optional, uses default if not specified)
+            capacity: Capacity for a newly created (or recreated) rule group,
+                already validated by the Export Options window. None uses the
+                default: the exported rule count plus CAPACITY_BUFFER. An
+                in-place update cannot change capacity.
             
         Returns:
             bool: True if deployment succeeded
@@ -1453,7 +1473,8 @@ EOF
         progress_frame = ttk.Frame(progress_dialog)
         progress_frame.pack(fill=tk.BOTH, expand=True, padx=20, pady=20)
         
-        ttk.Label(progress_frame, text="Deploying rule group to AWS...").pack(pady=20)
+        progress_label = ttk.Label(progress_frame, text="Deploying rule group to AWS...")
+        progress_label.pack(pady=20)
         progress_bar = ttk.Progressbar(progress_frame, mode='indeterminate')
         progress_bar.pack(pady=10)
         progress_bar.start(10)
@@ -1461,15 +1482,21 @@ EOF
         # Force dialog to display
         progress_dialog.update()
         
+        # Known before any AWS call so the error handlers can use them.
+        actual_capacity = 0
+        rule_group_exists = False
+        existing_capacity = None   # capacity of the existing group, when known
+        existing_unused = False    # existing group is in no firewall policy
+        
         try:
             # STEP 1: Convert rules if test mode
             export_rules = self._prepare_rules_for_export(rules, test_mode, default_drop)
             
-            # STEP 2: Calculate capacity
-            actual_capacity = len([r for r in export_rules 
-                                 if not getattr(r, 'is_comment', False) 
-                                 and not getattr(r, 'is_blank', False)])
-            capacity = actual_capacity + 100
+            # STEP 2: Rule count (one capacity unit per rule) and the
+            # capacity to create with (the Export Options value, else default)
+            actual_capacity = count_rules(export_rules)
+            if capacity is None:
+                capacity = actual_capacity + SuricataConstants.CAPACITY_BUFFER
             
             # STEP 3: Generate rules string (same builder as the templates,
             # including the test-mode warning block)
@@ -1504,6 +1531,7 @@ EOF
             
             # STEP 8: Check if rule group exists (for overwrite detection)
             rule_group_exists = False
+            recreate = False
             rule_group_arn = None
             update_token = None
             
@@ -1514,20 +1542,42 @@ EOF
                 )
                 
                 # Rule group exists - show overwrite confirmation
-                should_proceed = self._show_overwrite_confirmation_dialog(
+                choice = self._show_overwrite_confirmation_dialog(
                     rule_group_name, 
                     existing_rg,
-                    parent_app
+                    parent_app,
+                    capacity
                 )
                 
-                if not should_proceed:
+                if choice not in (CHOICE_UPDATE, CHOICE_RECREATE):
                     progress_dialog.destroy()
                     return False  # User declined to overwrite
                 
-                # Extract info needed for update
-                rule_group_exists = True
-                rule_group_arn = existing_rg['RuleGroupResponse']['RuleGroupArn']
-                update_token = existing_rg['UpdateToken']
+                rg_response = existing_rg.get('RuleGroupResponse', {})
+                found_capacity = rg_response.get('Capacity')
+                if isinstance(found_capacity, int) and not isinstance(found_capacity, bool):
+                    existing_capacity = found_capacity
+                existing_unused = rg_response.get('NumberOfAssociations', 0) == 0
+                
+                if choice == CHOICE_RECREATE:
+                    # Delete, wait until gone, then create (STEP 10)
+                    recreate = True
+                else:
+                    # In-place update keeps the group's capacity: stop before
+                    # calling AWS when the rules no longer fit (Req 8).
+                    if existing_capacity is not None and actual_capacity > existing_capacity:
+                        progress_dialog.destroy()
+                        messagebox.showerror(
+                            "Rule Group Capacity Exceeded",
+                            capacity_exceeded_message(rule_group_name, existing_capacity,
+                                                      actual_capacity, unused=existing_unused)
+                        )
+                        return False
+                    
+                    # Extract info needed for update
+                    rule_group_exists = True
+                    rule_group_arn = rg_response['RuleGroupArn']
+                    update_token = existing_rg['UpdateToken']
                     
             except client.exceptions.ResourceNotFoundException:
                 # Rule group doesn't exist - safe to create
@@ -1564,6 +1614,41 @@ EOF
                 # top-level update_rule_group parameter.
                 response = client.update_rule_group(**api_params)
             else:
+                if recreate:
+                    # Delete the unused group and wait until AWS reports it
+                    # gone; a delete is not immediate (Req 6.4, 6.5).
+                    progress_dialog.geometry("420x150")
+                    progress_label.config(
+                        text="Deleting existing rule group...\nThis can take a few minutes.")
+                    progress_dialog.update()
+                    try:
+                        delete_and_wait(client, rule_group_name,
+                                        on_wait=progress_dialog.update)
+                    except ClientError as delete_error:
+                        progress_dialog.destroy()
+                        delete_code = delete_error.response.get('Error', {}).get('Code', 'Unknown')
+                        delete_message = delete_error.response.get('Error', {}).get(
+                            'Message', str(delete_error))
+                        messagebox.showerror(
+                            "Rule Group Not Deleted",
+                            f"The existing rule group '{rule_group_name}' could not be "
+                            f"deleted, so no new rule group was created.\n\n"
+                            f"Error Code: {delete_code}\n"
+                            f"Message: {delete_message}"
+                        )
+                        return False
+                    except TimeoutError:
+                        progress_dialog.destroy()
+                        messagebox.showerror(
+                            "Rule Group Still Being Deleted",
+                            f"AWS is still deleting the existing rule group "
+                            f"'{rule_group_name}' after 5 minutes, so no new rule group "
+                            f"was created.\n\nTry the deployment again later."
+                        )
+                        return False
+                    progress_label.config(text="Creating rule group...")
+                    progress_dialog.update()
+                
                 # Create new rule group with tags
                 api_params = {
                     'RuleGroupName': rule_group_name,
@@ -1576,7 +1661,25 @@ EOF
                 
                 # ReferenceSets is nested inside RuleGroup (see STEP 6); it is not a
                 # top-level create_rule_group parameter.
-                response = client.create_rule_group(**api_params)
+                try:
+                    response = client.create_rule_group(**api_params)
+                except ClientError as create_error:
+                    if not recreate:
+                        raise
+                    # The old group is gone; report it, no restore (Req 6.6).
+                    progress_dialog.destroy()
+                    create_code = create_error.response.get('Error', {}).get('Code', 'Unknown')
+                    create_message = create_error.response.get('Error', {}).get(
+                        'Message', str(create_error))
+                    messagebox.showerror(
+                        "Rule Group Not Created",
+                        f"The existing rule group '{rule_group_name}' was deleted, but the "
+                        f"new one was not created.\n\n"
+                        f"Error Code: {create_code}\n"
+                        f"Message: {create_message}\n\n"
+                        f"Deploy again to create the rule group."
+                    )
+                    return False
             
             # Close progress dialog
             progress_dialog.destroy()
@@ -1597,7 +1700,11 @@ EOF
                     'rule_group_name': rule_group_name,
                     'arn': response['RuleGroupResponse']['RuleGroupArn'],
                     'rule_count': actual_capacity,
-                    'capacity': capacity
+                    # The capacity the group really has (Req 10): the created
+                    # value, or the existing group's capacity after an update.
+                    'capacity': (existing_capacity
+                                 if rule_group_exists and existing_capacity is not None
+                                 else capacity)
                 }
                 if test_mode:
                     export_details['precedence_simulation'] = True
@@ -1633,10 +1740,13 @@ EOF
             if error_code == 'AccessDeniedException':
                 messagebox.showerror(
                     "Insufficient AWS Permissions",
-                    "Your AWS credentials lack permission to create rule groups.\n\n"
+                    "Your AWS credentials lack permission to deploy rule groups.\n\n"
                     "Required IAM actions:\n"
+                    "• network-firewall:DescribeRuleGroup\n"
                     "• network-firewall:CreateRuleGroup\n"
-                    "• network-firewall:UpdateRuleGroup\n\n"
+                    "• network-firewall:UpdateRuleGroup\n"
+                    "• network-firewall:DeleteRuleGroup\n"
+                    "• network-firewall:TagResource\n\n"
                     "See Help > AWS Setup for complete IAM policy."
                 )
             elif error_code == 'LimitExceededException':
@@ -1648,6 +1758,15 @@ EOF
                     "• Total rule groups per account\n"
                     "• Total capacity units used\n\n"
                     "Consider deleting unused rule groups or requesting a limit increase."
+                )
+            elif is_capacity_exceeded_error(error_code, error_message):
+                messagebox.showerror(
+                    "Rule Group Capacity Exceeded",
+                    capacity_exceeded_message(
+                        rule_group_name,
+                        existing_capacity if rule_group_exists else None,
+                        actual_capacity,
+                        unused=rule_group_exists and existing_unused)
                 )
             elif error_code == 'InvalidRequestException':
                 messagebox.showerror(
@@ -1767,16 +1886,21 @@ EOF
         return reference_sets
     
     def _show_overwrite_confirmation_dialog(self, rule_group_name: str, existing_rg: dict,
-                                           parent_app) -> bool:
+                                           parent_app, capacity: Optional[int] = None):
         """Show confirmation dialog when rule group already exists
         
         Args:
             rule_group_name: Name of existing rule group
             existing_rg: Existing rule group details from describe_rule_group
             parent_app: Reference to parent application for dialog creation
+            capacity: Capacity chosen in Export Options. When it differs from
+                the existing group's capacity, a group in a firewall policy
+                gets a note that the capacity is not applied, and an unused
+                group gets the option to delete and recreate it.
             
         Returns:
-            bool: True if user confirms overwrite, False otherwise
+            CHOICE_UPDATE to update in place, CHOICE_RECREATE to delete the
+            group and create it with ``capacity``, or CHOICE_CANCEL.
         """
         from tkinter import messagebox
         
@@ -1816,10 +1940,11 @@ EOF
         
         # Build dialog with bold text support if associations exist
         if existing_associations > 0:
+            capacity_note = show_capacity_note(existing_capacity, capacity)
             # Create custom dialog to support bold text for CRITICAL
             dialog = tk.Toplevel(parent_app.root)
             dialog.title("Confirm Overwrite")
-            dialog.geometry("550x400")
+            dialog.geometry("550x460" if capacity_note else "550x400")
             dialog.transient(parent_app.root)
             dialog.grab_set()
             
@@ -1835,7 +1960,8 @@ EOF
             # Create text widget for formatted message
             text_widget = tk.Text(main_frame, wrap=tk.WORD, font=("TkDefaultFont", 9),
                                  relief=tk.FLAT, cursor="arrow",
-                                 height=16, width=60, borderwidth=0, highlightthickness=0)
+                                 height=20 if capacity_note else 16, width=60,
+                                 borderwidth=0, highlightthickness=0)
             text_widget.pack(fill=tk.BOTH, expand=True, pady=(0, 15))
             
             # Configure tags
@@ -1861,6 +1987,14 @@ EOF
             text_widget.insert(tk.END, f" This rule group is currently attached to {existing_associations} firewall(s).\n")
             text_widget.insert(tk.END, "Overwriting will immediately affect live traffic on these firewalls!\n\n")
             
+            # Capacity note: an update cannot change the capacity (Req 7.1)
+            if capacity_note:
+                text_widget.insert(
+                    tk.END,
+                    f"Capacity stays at {existing_capacity}. An update cannot change a rule "
+                    f"group's capacity, so the capacity entered in Export Options "
+                    f"({capacity}) is not applied.\n\n")
+            
             text_widget.insert(tk.END, "Are you sure you want to overwrite the existing rule group?")
             
             # Make read-only
@@ -1870,14 +2004,14 @@ EOF
             button_frame = ttk.Frame(main_frame)
             button_frame.pack(fill=tk.X)
             
-            result = [False]
+            result = [CHOICE_CANCEL]
             
             def on_yes():
-                result[0] = True
+                result[0] = CHOICE_UPDATE
                 dialog.destroy()
             
             def on_no():
-                result[0] = False
+                result[0] = CHOICE_CANCEL
                 dialog.destroy()
             
             ttk.Button(button_frame, text="Yes", command=on_yes).pack(side=tk.RIGHT, padx=(5, 0))
@@ -1885,6 +2019,12 @@ EOF
             
             dialog.wait_window()
             return result[0]
+        elif show_recreate_option(existing_associations, existing_capacity, capacity):
+            # Unused group and a different capacity: offer delete-and-recreate.
+            # A messagebox cannot hold a checkbox, so this is a small Toplevel
+            # with the same title, message and Yes/No buttons.
+            return self._show_recreate_overwrite_dialog(
+                warning_message, existing_capacity, capacity, parent_app)
         else:
             # No associations - use standard messagebox
             warning_message += "Are you sure you want to overwrite the existing rule group?"
@@ -1895,7 +2035,69 @@ EOF
                 icon='warning'
             )
             
-            return response
+            return CHOICE_UPDATE if response else CHOICE_CANCEL
+    
+    def _show_recreate_overwrite_dialog(self, warning_message: str, existing_capacity,
+                                        capacity: int, parent_app):
+        """Confirm Overwrite for an unused group, with the recreate checkbox.
+
+        Returns:
+            CHOICE_RECREATE when Yes is clicked with the checkbox ticked,
+            CHOICE_UPDATE for Yes without it, CHOICE_CANCEL for No or the
+            window's close button.
+        """
+        dialog = tk.Toplevel(parent_app.root)
+        dialog.title("Confirm Overwrite")
+        dialog.resizable(True, True)
+        dialog.geometry("+%d+%d" % (
+            parent_app.root.winfo_rootx() + 150,
+            parent_app.root.winfo_rooty() + 150
+        ))
+        
+        result = [CHOICE_CANCEL]
+        recreate_var = tk.BooleanVar(master=dialog, value=False)
+        
+        def on_yes():
+            result[0] = CHOICE_RECREATE if recreate_var.get() else CHOICE_UPDATE
+            dialog.destroy()
+        
+        def on_no():
+            result[0] = CHOICE_CANCEL
+            dialog.destroy()
+        
+        dialog.protocol("WM_DELETE_WINDOW", on_no)
+        
+        main_frame = ttk.Frame(dialog)
+        main_frame.pack(fill=tk.BOTH, expand=True, padx=20, pady=20)
+        
+        # Buttons first (bottom) so they stay visible at any size
+        button_frame = ttk.Frame(main_frame)
+        button_frame.pack(side=tk.BOTTOM, fill=tk.X, pady=(15, 0))
+        ttk.Button(button_frame, text="Yes", command=on_yes).pack(side=tk.RIGHT, padx=(5, 0))
+        ttk.Button(button_frame, text="No", command=on_no).pack(side=tk.RIGHT)
+        
+        ttk.Label(main_frame, text=warning_message.rstrip('\n'), justify=tk.LEFT,
+                  wraplength=500).pack(side=tk.TOP, anchor=tk.W)
+        
+        ttk.Checkbutton(
+            main_frame,
+            text=f"Delete the existing rule group first, then create it with capacity {capacity}",
+            variable=recreate_var
+        ).pack(side=tk.TOP, anchor=tk.W, pady=(12, 0))
+        ttk.Label(
+            main_frame,
+            text=f"Use this to change the capacity (currently {existing_capacity}).",
+            foreground="gray"
+        ).pack(side=tk.TOP, anchor=tk.W, padx=(22, 0))
+        
+        ttk.Label(main_frame, text="Are you sure you want to overwrite the existing rule group?",
+                  justify=tk.LEFT, wraplength=500).pack(side=tk.TOP, anchor=tk.W, pady=(12, 0))
+        
+        dialog.update_idletasks()
+        dialog.minsize(dialog.winfo_reqwidth(), dialog.winfo_reqheight())
+        dialog.grab_set()
+        dialog.wait_window()
+        return result[0]
     
     def _show_deployment_success(self, rule_group_name: str, response: dict, 
                                  rule_count: int, parent_app):

@@ -8,6 +8,7 @@ Extracted from the main application for better modularity and testability.
 Version: See version.py for current version information
 """
 
+import collections
 import copy
 import functools
 import html as html_module
@@ -18,7 +19,8 @@ from src.core.suricata_rule import SuricataRule
 from src.core.rule_options import split_option_statements as _split_option_statements, mask_quoted_values as _mask_quoted_values
 from src.core.version import get_analyzer_version
 from src.analysis.finding_model import Category, Severity, tag_finding
-from src.core.aws_rule_constraints import is_reject_allowed, reject_allowlist_text
+from src.core.aws_rule_constraints import (
+    is_reject_allowed, is_syn_only_without_direction, reject_allowlist_text)
 
 
 # Option-statement prefixes that SuricataRule.from_string leaves out of
@@ -113,14 +115,7 @@ def flowbits_ops(rule):
     lowercased; names split on ``|`` and ``&``. Whitespace around ``:`` and
     ``,`` is allowed.
     """
-    ops = []
-    for statement in _split_option_statements(_rule_options_text(rule)):
-        m = _FLOWBITS_STMT_RE.match(statement)
-        if not m:
-            continue
-        names = [n.strip() for n in re.split(r'[|&]', m.group(2) or '') if n.strip()]
-        ops.append((m.group(1).lower(), names))
-    return ops
+    return _flowbits_ops_text(_rule_options_text(rule))
 
 
 # Option keywords that never change which traffic a rule matches (logging,
@@ -166,6 +161,481 @@ def _strip_non_matching(text):
     return '; '.join(kept) + (';' if kept else '')
 
 
+# ---------------------------------------------------------------------------
+# SIG type classification (the shared classifier)
+# ---------------------------------------------------------------------------
+
+# Matching keywords that keep an otherwise IP-only rule IP-only: the keywords
+# the public Suricata 8 source marks IP-only compatible, plus ip_proto (folded
+# into the rule header). flowbits is decided by its operation (set only keeps
+# a rule IP-only), and iprep stays a packet rule (AWS Network Firewall does not
+# support it). Every other matching keyword makes a packet rule. Live-verified
+# on AWS Network Firewall: ip_proto and flowbits:set keep a rule IP-only;
+# flags, itype, icode, ttl, dsize, geoip and flowbits:unset make it a packet
+# rule.
+IPONLY_COMPATIBLE = frozenset({'ip_proto', 'hostbits', 'xbits', 'tag', 'threshold', 'detection_filter'})
+
+# Option keywords that never affect which traffic a rule matches.
+_NON_MATCHING_NAMES = frozenset((
+    'msg', 'sid', 'rev', 'gid', 'classtype', 'priority', 'reference',
+    'metadata', 'target', 'alert', 'noalert',
+))
+
+# Sticky buffers that make a rule an application transaction rule (APP_TX).
+_APP_LAYER_BUFFERS = (
+    'http.accept', 'http.accept_enc', 'http.accept_lang', 'http.connection',
+    'http.content_len', 'http.content_type', 'http.cookie', 'http.header',
+    'http.header_names', 'http.host', 'http.method', 'http.protocol',
+    'http.referer', 'http.request_body', 'http.request_header', 'http.request_line',
+    'http.response_body', 'http.response_header', 'http.response_line',
+    'http.server', 'http.start', 'http.stat_code', 'http.stat_msg',
+    'http.uri', 'http.uri.raw', 'http.user_agent',
+    'tls.cert_fingerprint', 'tls.cert_issuer', 'tls.cert_serial',
+    'tls.cert_subject', 'tls.certs', 'tls.sni', 'tls.version',
+    'dns.query', 'dns.answer',
+    'ssh.proto', 'ssh.software', 'ssh.protoversion', 'ssh.softwareversion',
+    'ja3.hash', 'ja3.string', 'ja3s.hash', 'ja3s.string',
+    'ja4.hash', 'ja4.string',
+    'file.data', 'file.name',
+    'smb.named_pipe', 'smb.share',
+    'krb5.cname', 'krb5.sname',
+    'dcerpc.iface', 'dcerpc.stub_data',
+    'ftp.command', 'ftp.command_line',
+    'frame:', 'modbus.', 'nfs3.', 'sip.', 'snmp.'
+)
+
+# Application protocols in the protocol field (APPLAYER without a buffer).
+_APP_LAYER_PROTOCOLS = frozenset((
+    'dcerpc', 'dhcp', 'dns', 'ftp', 'http', 'http2',
+    'https', 'ikev2', 'imap', 'krb5', 'msn', 'ntp',
+    'pop3', 'quic', 'rdp', 'smb', 'smtp', 'ssh', 'tftp', 'tls'))
+
+# Protocol_Table: the transports each application protocol runs over (public
+# Suricata 8 parser registrations; dns verified live on both transports). Used
+# by the overlap test, the containment test and the traditional layering check.
+_TCP_ONLY_APPS = frozenset(('http', 'http2', 'https', 'tls', 'ssh', 'smtp', 'ftp', 'imap', 'pop3',
+                            'smb', 'msn', 'rdp'))
+_UDP_ONLY_APPS = frozenset(('dhcp', 'ntp', 'tftp', 'snmp', 'quic', 'ikev2'))
+_DUAL_APPS = frozenset(('dns', 'krb5', 'nfs', 'dcerpc'))
+# The transport whose rules contain a dual-transport protocol in the containment
+# test; also its usual transport for partial coverage, so the two can't disagree.
+_USUAL_TRANSPORT = {'dns': 'udp', 'nfs': 'udp', 'krb5': 'tcp', 'dcerpc': 'tcp'}
+_TCP_ONLY = frozenset(('tcp',))
+_UDP_ONLY = frozenset(('udp',))
+_TCP_AND_UDP = frozenset(('tcp', 'udp'))
+
+# Well-known ports of each application protocol (partial coverage). 465, 993
+# and 995 carry TLS, so that traffic is matched as tls, not as the mail protocol.
+_STANDARD_PORTS = {
+    'http': (80,), 'http2': (80,), 'https': (443,), 'tls': (443,), 'ssh': (22,),
+    'smtp': (25, 587), 'ftp': (21,), 'imap': (143,), 'pop3': (110,), 'smb': (139, 445),
+    'msn': (1863,), 'rdp': (3389,), 'dns': (53,), 'dhcp': (67, 68), 'ntp': (123,),
+    'tftp': (69,), 'snmp': (161, 162), 'quic': (443,), 'ikev2': (500, 4500),
+    'krb5': (88,), 'nfs': (2049,), 'dcerpc': (135,),
+}
+
+# A positive app-layer-protocol statement (the negated form starts with '!').
+_POSITIVE_ALP_RE = re.compile(r'(?:^|;)\s*app-layer-protocol\s*:\s*([a-z0-9_-]+)')
+
+
+def _app_transports(proto):
+    # type: (str) -> Optional[frozenset]
+    """The transports ``proto`` runs over, or None when it is not in the table."""
+    proto = (proto or '').lower()
+    if proto in _TCP_ONLY_APPS:
+        return _TCP_ONLY
+    if proto in _UDP_ONLY_APPS:
+        return _UDP_ONLY
+    if proto in _DUAL_APPS:
+        return _TCP_AND_UDP
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Port reader (one reader for the overlap and the containment test). A port
+# specification is read into a sorted tuple of merged (low, high) ranges; no
+# set of port numbers is built, so open-ended ranges cost nothing.
+# ---------------------------------------------------------------------------
+_PORT_ALL = ((0, 65535),)
+_PORT_VAR_RE = re.compile(r'[$@][A-Za-z_][A-Za-z0-9_]*')
+_PORT_VAR_DEPTH = 8
+
+
+def _expand_port_variables(spec, variables, depth=0):
+    # type: (str, Optional[Dict], int) -> Optional[str]
+    """``spec`` with every $NAME replaced by its definition (recursively), or
+    None for an undefined variable or a definition loop. A .var dict value is
+    read from its 'definition'."""
+    if spec is None:
+        return None
+    text = str(spec).strip()
+    if '$' not in text and '@' not in text:
+        return text
+    if depth >= _PORT_VAR_DEPTH:
+        return None
+    missing = []
+
+    def _value(match):
+        value = (variables or {}).get(match.group(0))
+        if isinstance(value, dict):
+            value = value.get('definition')
+        if not isinstance(value, str) or not value.strip():
+            missing.append(match.group(0))
+            return ''
+        return value.strip()
+
+    expanded = _PORT_VAR_RE.sub(_value, text)
+    if missing:
+        return None
+    return _expand_port_variables(expanded, variables, depth + 1)
+
+
+def _split_port_list(text):
+    # type: (str) -> Optional[List[str]]
+    """Top-level comma parts of ``text`` (brackets nest), or None if malformed."""
+    parts = []
+    depth = 0
+    current = []
+    for ch in text:
+        if ch == '[':
+            depth += 1
+        elif ch == ']':
+            depth -= 1
+            if depth < 0:
+                return None
+        if ch == ',' and depth == 0:
+            parts.append(''.join(current).strip())
+            current = []
+        else:
+            current.append(ch)
+    if depth != 0:
+        return None
+    parts.append(''.join(current).strip())
+    if any(not part for part in parts):
+        return None
+    return parts
+
+
+def _merge_port_ranges(ranges):
+    # type: (List[Tuple[int, int]]) -> List[Tuple[int, int]]
+    merged = []
+    for low, high in sorted(ranges):
+        if merged and low <= merged[-1][1] + 1:
+            if high > merged[-1][1]:
+                merged[-1] = (merged[-1][0], high)
+        else:
+            merged.append((low, high))
+    return merged
+
+
+def _subtract_port_ranges(base, minus):
+    # type: (List[Tuple[int, int]], List[Tuple[int, int]]) -> List[Tuple[int, int]]
+    result = []
+    for low, high in base:
+        pieces = [(low, high)]
+        for m_low, m_high in minus:
+            kept = []
+            for p_low, p_high in pieces:
+                if m_high < p_low or m_low > p_high:
+                    kept.append((p_low, p_high))
+                    continue
+                if p_low < m_low:
+                    kept.append((p_low, m_low - 1))
+                if p_high > m_high:
+                    kept.append((m_high + 1, p_high))
+            pieces = kept
+        result.extend(pieces)
+    return _merge_port_ranges(result)
+
+
+def _port_list_ranges(parts, depth):
+    # type: (List[str], int) -> Optional[List[Tuple[int, int]]]
+    """A list's ranges: its positive parts (or every port when there are none)
+    minus its negated parts."""
+    positive = []
+    negative = []
+    for part in parts:
+        negated = part.startswith('!')
+        ranges = _parse_port_ranges(part[1:] if negated else part, depth + 1)
+        if ranges is None:
+            return None
+        (negative if negated else positive).extend(ranges)
+    base = _merge_port_ranges(positive) if positive else list(_PORT_ALL)
+    return _subtract_port_ranges(base, _merge_port_ranges(negative))
+
+
+def _parse_port_ranges(text, depth):
+    # type: (str, int) -> Optional[List[Tuple[int, int]]]
+    if depth > 32:
+        return None
+    text = text.strip()
+    if not text:
+        return None
+    parts = _split_port_list(text)
+    if parts is None:
+        return None
+    if len(parts) > 1:
+        return _port_list_ranges(parts, depth)
+    item = parts[0]
+    if item.startswith('!'):
+        inner = _parse_port_ranges(item[1:], depth + 1)
+        if inner is None:
+            return None
+        return _subtract_port_ranges(list(_PORT_ALL), inner)
+    if item.startswith('['):
+        if not item.endswith(']'):
+            return None
+        inner_parts = _split_port_list(item[1:-1])
+        if inner_parts is None:
+            return None
+        return _port_list_ranges(inner_parts, depth + 1)
+    if item.lower() == 'any':
+        return list(_PORT_ALL)
+    if ':' in item:
+        low, _sep, high = item.partition(':')
+        low = low.strip()
+        high = high.strip()
+        if not low and not high:
+            return None
+        if (low and not low.isdigit()) or (high and not high.isdigit()):
+            return None
+        first = int(low) if low else 0
+        last = int(high) if high else 65535
+        if first > last or last > 65535:
+            return None
+        return [(first, last)]
+    if item.isdigit():
+        port = int(item)
+        if port > 65535:
+            return None
+        return [(port, port)]
+    return None
+
+
+@functools.lru_cache(maxsize=4096)
+def _port_ranges(text):
+    # type: (str) -> Optional[Tuple[Tuple[int, int], ...]]
+    """Merged (low, high) ranges of an expanded port specification, or None
+    when it can't be read or matches no port. Handles any, single ports,
+    a:b, a: and :b, [...] lists (nested), !x inside a list and a negated
+    port, range or list."""
+    try:
+        ranges = _parse_port_ranges(text or '', 0)
+    except (ValueError, TypeError):
+        return None
+    if not ranges:
+        return None
+    return tuple(ranges)
+
+
+def _port_ranges_intersect(first, second):
+    # type: (Tuple, Tuple) -> bool
+    i = j = 0
+    while i < len(first) and j < len(second):
+        a_low, a_high = first[i]
+        b_low, b_high = second[j]
+        if a_low <= b_high and b_low <= a_high:
+            return True
+        if a_high < b_high:
+            i += 1
+        else:
+            j += 1
+    return False
+
+
+def _port_ranges_contain(broader, narrower):
+    # type: (Tuple, Tuple) -> bool
+    """True when every range of ``narrower`` lies inside one of ``broader``
+    (both merged, so a covered range lies inside a single broader range)."""
+    for low, high in narrower:
+        if not any(b_low <= low and high <= b_high for b_low, b_high in broader):
+            return False
+    return True
+
+
+def _port_in_ranges(port, ranges):
+    # type: (int, Tuple) -> bool
+    return any(low <= port <= high for low, high in ranges)
+
+
+# Protocol-detection rules keep flow scope only with these flow options.
+_DIRECTION_FLOW_TOKENS = frozenset(('to_server', 'to_client', 'from_client', 'from_server'))
+
+_LOW_LEVEL_PROTOCOLS = frozenset(('ip', 'tcp', 'udp', 'icmp'))
+
+# Application-layer drop types a packet pass can pre-empt (design 3.1a).
+_APP_DROP_TYPES = frozenset(('SIG_TYPE_APPLAYER', 'SIG_TYPE_APP_TX', 'SIG_TYPE_PDONLY'))
+
+# TCP-based application protocols (not_established never matches on them).
+_TCP_APP_PROTOCOLS = frozenset(('tls', 'https', 'http', 'http2', 'ssh', 'smtp', 'ftp', 'imap',
+                                'pop3', 'smb', 'dcerpc', 'msn', 'rdp'))
+
+# Types whose action covers the whole flow (asymmetric-flow table, design 3.4).
+_FLOW_SCOPE_TYPES = frozenset(('SIG_TYPE_APPLAYER', 'SIG_TYPE_APP_TX', 'SIG_TYPE_PDONLY',
+                               'SIG_TYPE_STREAM', 'SIG_TYPE_PKT_STREAM'))
+
+# Protocols whose server speaks first (greeting or banner).
+_SERVER_FIRST_PROTOCOLS = ('ssh', 'smtp', 'ftp', 'imap', 'pop3')
+
+# Server-first protocols whose clients wait for the server's greeting before
+# they send anything (live M6, I5, O5, F5); ssh clients send their banner at once.
+_GREETING_WAIT_PROTOCOLS = ('smtp', 'ftp', 'imap', 'pop3')
+
+# Buffers only the server sends (a client-side packet pass never covers them).
+_SERVER_BUFFERS = ('tls.cert_fingerprint', 'tls.cert_issuer', 'tls.cert_serial', 'tls.cert_subject',
+                   'tls.certs', 'ja3s.hash', 'ja3s.string', 'http.response_body', 'http.response_header',
+                   'http.response_line', 'http.server', 'http.stat_code', 'http.stat_msg', 'dns.answer')
+
+# xbits / hostbits conditions (isset / isnotset).
+_STATE_CONDITION_RE = re.compile(r'(^|;)\s*(xbits|hostbits)\s*:\s*(isset|isnotset)\b')
+
+# The client data an application-layer rule inspects, for finding text.
+_APP_DATA_NAMES = {'tls': 'TLS ClientHello', 'http': 'HTTP request', 'dns': 'DNS query'}
+
+# Per-rule facts shared by the classifier and the type-dependent checks.
+#   names         matching keyword names (lower case, quoted values masked)
+#   ordered_names the same names in statement order (first occurrence)
+#   flow_tokens   the values of every flow option, as a set
+#   flowbits_ops  ((op, (names...)), ...)
+#   sig_type      the detailed SIG type
+#   address_level a geoip packet rule without a flow keyword: it matches every
+#                 packet whose addresses and ports fit its header, with packet
+#                 scope (live-verified)
+#   conditional   flowbits isset/isnotset make the rule match conditionally
+RuleFacts = collections.namedtuple('RuleFacts', (
+    'names', 'ordered_names', 'flow_tokens', 'flowbits_ops', 'sig_type',
+    'address_level', 'conditional'))
+
+
+def _negated_address(src_net, dst_net):
+    # type: (str, str) -> bool
+    """True when either address contains a negation (![..], [a,!b], !a)."""
+    for net in (src_net, dst_net):
+        if not net or net.lower() == 'any':
+            continue
+        if net.startswith('!'):
+            return True
+        if '!' in net and '[' in net:
+            return True
+    return False
+
+
+def _flowbits_ops_text(text):
+    # type: (str) -> List[Tuple[str, List[str]]]
+    ops = []
+    for statement in _split_option_statements(text or ''):
+        m = _FLOWBITS_STMT_RE.match(statement)
+        if not m:
+            continue
+        names = [n.strip() for n in re.split(r'[|&]', m.group(2) or '') if n.strip()]
+        ops.append((m.group(1).lower(), names))
+    return ops
+
+
+def _keyword_names_and_flow(keyword_content):
+    # type: (str) -> Tuple[List[str], frozenset]
+    """(ordered matching keyword names, flow tokens) from masked option text."""
+    try:
+        statements = _split_option_statements(keyword_content)
+    except Exception:
+        statements = keyword_content.split(';')
+    ordered = []
+    tokens = set()
+    for part in statements:
+        part = part.strip()
+        if not part:
+            continue
+        name, _, value = part.partition(':')
+        name = name.strip().lower()
+        if not name or name in _NON_MATCHING_NAMES:
+            continue
+        if name not in ordered:
+            ordered.append(name)
+        if name == 'flow':
+            for token in value.split(','):
+                token = token.strip().lower()
+                if token:
+                    tokens.add(token)
+    return ordered, frozenset(tokens)
+
+
+def _classify(protocol, names, flow_tokens, ops, content, src_net, dst_net):
+    # type: (...) -> str
+    """The detailed SIG type, as AWS Network Firewall acts on it.
+
+    ``content`` is the lower-cased option text (msg/sid/rev excluded) with
+    quoted values masked; ``names`` the matching keyword names.
+    """
+    # 1. Decoder events only.
+    if 'decode-event:' in content or protocol == 'pkthdr':
+        return 'SIG_TYPE_DEONLY'
+    # 2. Application transaction: a sticky buffer.
+    if any(buffer in content for buffer in _APP_LAYER_BUFFERS):
+        return 'SIG_TYPE_APP_TX'
+    set_only = all(op == 'set' for op, _names in ops)
+    payload = bool(names & {'content', 'byte_test', 'byte_extract'})
+    # 3. Protocol detection (app-layer-protocol). With a flow option other
+    #    than a direction (for example flow:established) it is a packet rule.
+    if 'app-layer-protocol' in names:
+        if protocol in _APP_LAYER_PROTOCOLS:
+            return 'SIG_TYPE_PDONLY'
+        if not payload:
+            if (flow_tokens <= _DIRECTION_FLOW_TOKENS and set_only
+                    and names - {'app-layer-protocol', 'flow', 'flowbits'} <= IPONLY_COMPATIBLE):
+                return 'SIG_TYPE_PDONLY'
+            return 'SIG_TYPE_PKT'
+    # 4. Payload: anchored content is packet-stream, other content stream.
+    if 'content:' in content:
+        if 'startswith' in content or 'depth:' in content:
+            return 'SIG_TYPE_PKT_STREAM'
+    if 'content:' in content or 'byte_extract:' in content or 'byte_test:' in content:
+        return 'SIG_TYPE_STREAM'
+    if protocol == 'tcp-stream':
+        return 'SIG_TYPE_STREAM'
+    # 5. Application protocol in the protocol field: flow scope whatever its
+    #    flow options, flowbits or other keywords (live-verified).
+    if protocol in _APP_LAYER_PROTOCOLS:
+        if 'pcre' in names or 'isdataat' in names:
+            return 'SIG_TYPE_STREAM'
+        return 'SIG_TYPE_APPLAYER'
+    # 6. tcp-pkt.
+    if protocol == 'tcp-pkt':
+        return 'SIG_TYPE_PKT'
+    # 7. IP-only only with no flow keyword and IP-only compatible keywords.
+    if 'flow' in names:
+        return 'SIG_TYPE_PKT'
+    if 'iprep' in names or 'flowint' in names:
+        return 'SIG_TYPE_PKT'
+    if not set_only:
+        return 'SIG_TYPE_PKT'
+    if not (names - {'flowbits'}) <= IPONLY_COMPATIBLE:
+        return 'SIG_TYPE_PKT'
+    if _negated_address(src_net, dst_net):
+        return 'SIG_TYPE_LIKE_IPONLY'
+    return 'SIG_TYPE_IPONLY'
+
+
+@functools.lru_cache(maxsize=65536)
+def _static_rule_facts(protocol, src_net, dst_net, original_options, content):
+    # type: (str, str, str, str, str) -> RuleFacts
+    """Facts that depend only on the rule text (cached; see RuleFacts)."""
+    protocol = (protocol or '').lower()
+    keyword_content = _option_views(original_options or '', content or '')[1]
+    ordered, flow_tokens = _keyword_names_and_flow(keyword_content)
+    names = frozenset(ordered)
+    ops = tuple((op, tuple(n)) for op, n in _flowbits_ops_text(original_options or content or ''))
+    sig_type = _classify(protocol, names, flow_tokens, ops, keyword_content.lower(),
+                         src_net or '', dst_net or '')
+    rest = names - {'flowbits'}
+    address_level = (sig_type == 'SIG_TYPE_PKT'
+                     and protocol in _LOW_LEVEL_PROTOCOLS
+                     and 'flow' not in names
+                     and 'geoip' in rest
+                     and rest <= (IPONLY_COMPATIBLE | {'geoip'})
+                     and all(op == 'set' for op, _n in ops))
+    return RuleFacts(names, tuple(ordered), flow_tokens, ops, sig_type, address_level, None)
+
+
 class RuleAnalyzer:
     """Analyzes Suricata rules for conflicts, shadowing, and optimization opportunities"""
     
@@ -207,6 +677,7 @@ class RuleAnalyzer:
         """
         conflicts = {'critical': [], 'warning': [], 'info': [], 'protocol_layering': [], 'sticky_buffer_order': [], 'udp_flow_established': [], 'protocol_keyword_mismatch': [], 'asymmetric_flow': [], 'reject_unsupported_protocol': [], 'unsupported_keywords': [], 'pcre_restrictions': [], 'priority_strict_order': []}
         self._handshake_drop_findings = {}
+        self._packet_pass_findings = set()
         self._line_labels = line_labels or None
         self._qualify_groups = False
         
@@ -322,6 +793,8 @@ class RuleAnalyzer:
         
         # Check for asymmetric flow policies (one direction allowed, other blocked)
         asymmetric_flow_issues = self.check_asymmetric_flow_policies(rules, variables)
+        # A packet pass without a flow keyword whose replies are dropped.
+        asymmetric_flow_issues.extend(self.check_packet_pass_reply_drop(rules, variables))
         conflicts['asymmetric_flow'] = asymmetric_flow_issues
         
         # Check for reject actions on protocols outside the AWS reject allowlist
@@ -377,6 +850,12 @@ class RuleAnalyzer:
         }
         for key, sev in fixed.items():
             for finding in (conflicts.get(key) or []):
+                # A packet-level drop that covers only part of the pass's
+                # traffic is Informational (Partial_Coverage).
+                if (key == 'packet_drop_flow_pass' and hasattr(finding, 'get')
+                        and finding.get('severity') == 'info'):
+                    tag_finding(finding, key, Severity.INFORMATIONAL)
+                    continue
                 tag_finding(finding, key, sev)
         
         # Mixed-severity categories: map the per-item legacy 'severity' string.
@@ -1052,16 +1531,14 @@ class RuleAnalyzer:
         if proto1 == 'ip':
             return True
         
-        # TCP is broader than all TCP-based application layer protocols
-        tcp_app_protocols = {'http', 'http2', 'https', 'tls', 'ssh', 'smtp', 'ftp', 'smb',
-                            'dcerpc', 'imap', 'pop3', 'krb5', 'msn', 'ikev2', 'rdp'}
-        if proto1 == 'tcp' and proto2 in tcp_app_protocols:
-            return True
-        
-        # UDP is broader than all UDP-based application layer protocols
-        udp_app_protocols = {'dns', 'dhcp', 'ntp', 'tftp', 'snmp', 'quic', 'nfs'}
-        if proto1 == 'udp' and proto2 in udp_app_protocols:
-            return True
+        # tcp / udp contain the application protocols that run only over them,
+        # and a dual-transport protocol (dns, nfs, krb5, dcerpc) through its
+        # usual transport (Protocol_Table).
+        if proto1 in ('tcp', 'udp'):
+            if proto2 in _DUAL_APPS:
+                return _USUAL_TRANSPORT[proto2] == proto1
+            transports = _app_transports(proto2)
+            return transports is not None and proto1 in transports
         
         return False
     
@@ -1416,128 +1893,51 @@ class RuleAnalyzer:
             return True
         if port1 == 'any':
             return True  # 'any' is broader than everything
-        if port2 == 'any':
-            return False  # Specific port cannot be broader than 'any'
         
-        # For complete shadowing, we need port1 to completely contain port2
+        # For complete shadowing, port1 must contain every port of port2. A
+        # form that can't be read counts as "does not cover".
         try:
             # Simple case: both are single ports
             if port1.isdigit() and port2.isdigit():
                 return int(port1) == int(port2)
-            
-            # Parse port specifications for range/list analysis (with variable resolution)
-            ports1 = self.parse_port_specification(port1, variables)
-            ports2 = self.parse_port_specification(port2, variables)
-            
-            # If parsing failed for either, be conservative
-            if ports1 is None or ports2 is None:
+            ranges1 = self._port_spec_ranges(port1, variables)
+            ranges2 = self._port_spec_ranges(port2, variables)
+            if ranges1 is None or ranges2 is None:
                 return False
-            
-            # Check if all ports in port2 are contained within port1's specification
-            return self.port_set_contains(ports1, ports2)
-            
-        except:
+            return _port_ranges_contain(ranges1, ranges2)
+        except Exception:
             return False
+
+    def _port_spec_ranges(self, port_spec, variables=None):
+        """Merged port ranges of a rule's port field with its variables
+        expanded, or None when it can't be read (the port reader)."""
+        text = _expand_port_variables(port_spec, variables)
+        if text is None:
+            return None
+        return _port_ranges(text)
     
     def parse_port_specification(self, port_spec: str, variables: Dict[str, str] = None) -> Optional[set]:
         """Parse a port specification into a set of port numbers
-        
+
+        Compatibility wrapper over the port reader (``_port_spec_ranges``); the
+        analyzer itself works on ranges and does not call it.
+
         Args:
             port_spec: Port specification (e.g., "80", "[80:90]", "[80,443]", "!80", "$HTTP_PORTS")
             variables: Dictionary of variable definitions for resolution
-            
+
         Returns:
-            Set of port numbers, or None if specification is too complex/invalid
+            Set of port numbers, or None if the specification can't be read
         """
-        try:
-            port_spec = port_spec.strip()
-            
-            # Resolve port variables
-            if port_spec.startswith(('$', '@')) and variables:
-                resolved_port = variables.get(port_spec, port_spec)
-                if resolved_port != port_spec:
-                    # Handle dictionary format from .var files
-                    if isinstance(resolved_port, dict):
-                        resolved_port = resolved_port.get('definition', resolved_port)
-                        if not isinstance(resolved_port, str):
-                            return None
-                    port_spec = resolved_port
-                elif port_spec.startswith(('$', '@')):
-                    # Variable not found, be conservative
-                    return None
-            
-            # Handle bracketed port specifications - remove brackets and parse content
-            if port_spec.startswith('[') and port_spec.endswith(']'):
-                port_spec = port_spec[1:-1].strip()  # Remove brackets
-                if not port_spec:
-                    return None  # Empty brackets
-            
-            # Handle simple negated ports - these are complex, return None to be conservative
-            if port_spec.startswith('!') and ',' not in port_spec:
-                return None
-            
-            ports = set()
-            excluded_ports = set()
-            
-            # Split by comma for port lists
-            for part in port_spec.split(','):
-                part = part.strip()
-                
-                # Handle negated parts within bracketed specs
-                if part.startswith('!'):
-                    negated_part = part[1:].strip()
-                    
-                    if negated_part.isdigit():
-                        # Single negated port (e.g., !83)
-                        port = int(negated_part)
-                        if 1 <= port <= 65535:
-                            excluded_ports.add(port)
-                    elif ':' in negated_part:
-                        # Negated range (e.g., !8080:8090) - this is complex, be conservative
-                        return None
-                    else:
-                        # Other negated specs are too complex
-                        return None
-                    continue
-                
-                if ':' in part:
-                    # Port range (e.g., "80:90")
-                    range_parts = part.split(':')
-                    if len(range_parts) != 2:
-                        return None  # Invalid range format
-                    
-                    start_str, end_str = range_parts
-                    if not start_str.isdigit() or not end_str.isdigit():
-                        return None  # Invalid range values
-                    
-                    start_port = int(start_str)
-                    end_port = int(end_str)
-                    
-                    # Validate port range
-                    if start_port < 1 or end_port > 65535 or start_port > end_port:
-                        return None  # Invalid port range
-                    
-                    # Add all ports in range
-                    for port in range(start_port, end_port + 1):
-                        ports.add(port)
-                        
-                elif part.isdigit():
-                    # Single port
-                    port = int(part)
-                    if port < 1 or port > 65535:
-                        return None  # Invalid port number
-                    ports.add(port)
-                    
-                else:
-                    # Complex specification we don't handle (variables, etc.)
-                    return None
-            
-            # Apply exclusions: remove excluded ports from the final set
-            final_ports = ports - excluded_ports
-            return final_ports if final_ports else None
-            
-        except (ValueError, OverflowError):
+        ranges = self._port_spec_ranges(port_spec, variables)
+        if ranges is None:
             return None
+        if sum(high - low + 1 for low, high in ranges) > 65536:
+            return None
+        ports = set()
+        for low, high in ranges:
+            ports.update(range(low, high + 1))
+        return ports
     
     def port_set_contains(self, broader_ports: set, specific_ports: set) -> bool:
         """Check if broader_ports set completely contains specific_ports set
@@ -2206,10 +2606,24 @@ class RuleAnalyzer:
         lower_type = self.get_suricata_rule_type(lower_rule)
         
         # Check for type-based processing conflicts (regardless of file order)
+        self._pair_verified_clear = False
         type_conflict = self.check_rule_type_conflict(upper_rule, lower_rule, upper_line, lower_line, 
                                                      upper_type, lower_type, variables)
         if type_conflict:
             return type_conflict
+        if self._pair_verified_clear:
+            self._pair_verified_clear = False
+            return None
+
+        # Two packet rules: an address-level (geoip) drop against another
+        # packet rule (design 3.2).
+        if upper_type == 'SIG_TYPE_PKT' and lower_type == 'SIG_TYPE_PKT':
+            pair = self._packet_pair_finding(upper_rule, lower_rule, upper_line, lower_line, variables)
+            if pair is not None:
+                finding, sev = pair
+                if finding is None:
+                    return None
+                return tag_finding(finding, Category.PROTOCOL_LAYERING, sev)
         
         # Original protocol layering logic for low-level vs high-level protocols
         return self.check_traditional_protocol_layering(upper_rule, lower_rule, upper_line, lower_line, variables)
@@ -2230,99 +2644,25 @@ class RuleAnalyzer:
         - SIG_TYPE_APPLAYER (Application Layer Protocol)
         - SIG_TYPE_APP_TX (Application Layer Transaction)
         - SIG_TYPE_NOT_SET (error/unknown)
+
+        The type is the one AWS Network Firewall acts on (live-verified),
+        which differs from the Suricata documentation in places: an
+        application-protocol rule without a buffer or payload keeps flow
+        scope even with flow:established. Cached per rule text.
         """
-        content = self._keyword_content(rule).lower()
-        protocol = rule.protocol.lower()
-        
-        # 1. DECODER EVENTS ONLY - decode-event keyword
-        if 'decode-event:' in content or protocol == 'pkthdr':
-            return 'SIG_TYPE_DEONLY'
-        
-        # 2. APPLICATION TRANSACTION - Sticky buffer keywords
-        app_layer_buffers = [
-            'http.accept', 'http.accept_enc', 'http.accept_lang', 'http.connection',
-            'http.content_len', 'http.content_type', 'http.cookie', 'http.header',
-            'http.header_names', 'http.host', 'http.method', 'http.protocol',
-            'http.referer', 'http.request_body', 'http.request_header', 'http.request_line',
-            'http.response_body', 'http.response_header', 'http.response_line',
-            'http.server', 'http.start', 'http.stat_code', 'http.stat_msg',
-            'http.uri', 'http.uri.raw', 'http.user_agent',
-            'tls.cert_fingerprint', 'tls.cert_issuer', 'tls.cert_serial',
-            'tls.cert_subject', 'tls.certs', 'tls.sni', 'tls.version',
-            'dns.query', 'dns.answer',
-            'ssh.proto', 'ssh.software', 'ssh.protoversion', 'ssh.softwareversion',
-            'ja3.hash', 'ja3.string', 'ja3s.hash', 'ja3s.string',
-            'ja4.hash', 'ja4.string',
-            'file.data', 'file.name',
-            'smb.named_pipe', 'smb.share',
-            'krb5.cname', 'krb5.sname',
-            'dcerpc.iface', 'dcerpc.stub_data',
-            'ftp.command', 'ftp.command_line',
-            'frame:', 'modbus.', 'nfs3.', 'sip.', 'snmp.'
-        ]
-        
-        if any(buffer in content for buffer in app_layer_buffers):
-            return 'SIG_TYPE_APP_TX'
-        
-        # 3. PROTOCOL DETECTION ONLY - app-layer-protocol keyword
-        # NOTE: Since Suricata 7, this is PDONLY not APPLAYER
-        if 'app-layer-protocol:' in content:
-            return 'SIG_TYPE_PDONLY'
-        
-        # 4. PACKET-STREAM - content with startswith or depth (anchored)
-        if 'content:' in content:
-            if 'startswith' in content or 'depth:' in content:
-                return 'SIG_TYPE_PKT_STREAM'
-        
-        # 5. STREAM - unanchored content or byte_extract/byte_test
-        if 'content:' in content or 'byte_extract:' in content or 'byte_test:' in content:
-            return 'SIG_TYPE_STREAM'
-        
-        if protocol == 'tcp-stream':
-            return 'SIG_TYPE_STREAM'
-        
-        # 6. APPLICATION LAYER PROTOCOL - app protocol in protocol field
-        app_layer_protocols = ['dcerpc', 'dhcp', 'dns', 'ftp', 'http', 'http2', 
-                               'https', 'ikev2', 'imap', 'krb5', 'msn', 'ntp', 
-                               'pop3', 'quic', 'rdp', 'smb', 'smtp', 'ssh', 'tftp', 'tls']
-        
-        if protocol in app_layer_protocols:
-            # Check if variable-like keywords force packet-level classification
-            if 'flow:established' in content or 'flow:not_established' in content:
-                return 'SIG_TYPE_PKT'
-            return 'SIG_TYPE_APPLAYER'
-        
-        # 7. PACKET - Variable-like keywords or flow keywords
-        # flowbits:isset/isnotset (NOT set/unset/toggle)
-        if any(keyword in content for keyword in ['flowbits:isset', 'flowbits:isnotset']):
-            return 'SIG_TYPE_PKT'
-        
-        # flowint - Per docs, all flowint operations (isset, notset, and all arithmetic
-        # operators like +, -, =, <, >, etc.) force PKT type. Only defining or unsetting
-        # the variable doesn't change the type. Since flowint is almost always used with
-        # operators, we conservatively treat any flowint usage as PKT.
-        if 'flowint:' in content:
-            return 'SIG_TYPE_PKT'
-        
-        # iprep keyword
-        if 'iprep:' in content:
-            return 'SIG_TYPE_PKT'
-        
-        # flow: keyword (any flow keyword makes it packet type)
-        if 'flow:' in content:
-            return 'SIG_TYPE_PKT'
-        
-        # tcp-pkt protocol
-        if protocol == 'tcp-pkt':
-            return 'SIG_TYPE_PKT'
-        
-        # 8. LIKE_IPONLY - IP-only rules with negated addresses
-        # Check if source or destination has negated addresses
-        if self._has_negated_addresses(rule.src_net, rule.dst_net):
-            return 'SIG_TYPE_LIKE_IPONLY'
-        
-        # 9. IPONLY - Basic IP/protocol rules with no keywords
-        return 'SIG_TYPE_IPONLY'
+        return self._static_facts(rule).sig_type
+
+    @staticmethod
+    def _static_facts(rule) -> RuleFacts:
+        return _static_rule_facts(getattr(rule, 'protocol', '') or '',
+                                  getattr(rule, 'src_net', '') or '',
+                                  getattr(rule, 'dst_net', '') or '',
+                                  getattr(rule, 'original_options', '') or '',
+                                  getattr(rule, 'content', '') or '')
+
+    def _rule_facts(self, rule) -> RuleFacts:
+        """The rule's RuleFacts, with ``conditional`` for this run."""
+        return self._static_facts(rule)._replace(conditional=self._flowbits_conditional(rule))
     
     def _has_negated_addresses(self, src_net: str, dst_net: str) -> bool:
         """Check if network specification contains negated addresses
@@ -2332,15 +2672,7 @@ class RuleAnalyzer:
         - [10.0.0.0/8,!10.0.0.5] - group with negation
         - !192.168.1.0/24 - simple negation
         """
-        for net in [src_net, dst_net]:
-            if not net or net.lower() == 'any':
-                continue
-            # Check for negation patterns
-            if net.startswith('!'):
-                return True
-            if '!' in net and '[' in net:
-                return True
-        return False
+        return _negated_address(src_net, dst_net)
     
     def map_detailed_to_simplified(self, detailed_type: str) -> str:
         """Map detailed 10-type classification to simplified 3-tier for conflict detection
@@ -2414,84 +2746,6 @@ class RuleAnalyzer:
         """
         detailed_type = self.get_detailed_suricata_rule_type(rule)
         return self.map_detailed_to_simplified(detailed_type)
-    
-    def get_suricata_rule_type_legacy(self, rule: SuricataRule) -> str:
-        """Legacy implementation - kept for reference but not used
-        
-        Per https://docs.suricata.io/en/latest/rules/rule-types.html
-        """
-        content = (rule.content or '').lower()
-        protocol = rule.protocol.lower()
-        
-        # FIRST: Check for application layer sticky buffers - these take precedence
-        # Rules with app-layer sticky buffers are APP_TX (application transaction rules)
-        app_layer_buffers = [
-            'http.accept', 'http.accept_enc', 'http.accept_lang', 'http.connection',
-            'http.content_len', 'http.content_type', 'http.cookie', 'http.header',
-            'http.header_names', 'http.host', 'http.method', 'http.protocol',
-            'http.referer', 'http.request_body', 'http.request_header', 'http.request_line',
-            'http.response_body', 'http.response_header', 'http.response_line',
-            'http.server', 'http.start', 'http.stat_code', 'http.stat_msg',
-            'http.uri', 'http.uri.raw', 'http.user_agent',
-            'tls.cert_fingerprint', 'tls.cert_issuer', 'tls.cert_serial',
-            'tls.cert_subject', 'tls.certs', 'tls.sni', 'tls.version',
-            'dns.query', 'dns.answer',
-            'ssh.proto', 'ssh.software',
-            'ja3.hash', 'ja3.string', 'ja3s.hash', 'ja3s.string',
-            'ja4.hash', 'ja4.string',
-            'file.data', 'file.name',
-            'smb.named_pipe', 'smb.share',
-            'krb5.cname', 'krb5.sname',
-            'dcerpc.iface', 'dcerpc.stub_data',
-            'ftp.command', 'ftp.command_line'
-        ]
-        
-        if any(buffer in content for buffer in app_layer_buffers):
-            return 'SIG_TYPE_APPLAYER'
-        
-        # SECOND: Check for application layer protocols in the protocol field
-        # These are SIG_TYPE_APPLAYER unless modified by variable-like keywords
-        if protocol in ['dcerpc', 'dhcp', 'dns', 'ftp', 'http', 'http2', 'https', 'ikev2', 'imap', 'krb5', 'msn', 'ntp', 'quic', 'smb', 'smtp', 'ssh', 'tftp', 'tls']:
-            # Check if variable-like keywords force packet-level classification
-            # Per documentation: flow:established or flow:not_established force packet type
-            if 'flow:established' in content or 'flow:not_established' in content or 'not_established' in content:
-                return 'SIG_TYPE_PKT'
-            return 'SIG_TYPE_APPLAYER'
-        
-        # THIRD: Check for Protocol Detection (app-layer-protocol keyword)
-        # Per documentation: Since Suricata 7, this is classified as PDONLY, not APPLAYER
-        # However, for AWS Network Firewall analysis, we treat it as APPLAYER for conflict detection
-        # TODO: Consider adding SIG_TYPE_PDONLY if more granular classification is needed
-        if 'app-layer-protocol:' in content:
-            return 'SIG_TYPE_APPLAYER'
-        
-        # FOURTH: Check for variable-like keywords that force packet-level classification
-        # Per https://docs.suricata.io/en/latest/rules/rule-types.html#variable-like-keywords-sig-type
-        
-        # Rules with flow:established or flow:not_established become packet rules
-        if 'flow:established' in content or 'flow:not_established' in content or 'not_established' in content:
-            return 'SIG_TYPE_PKT'
-        
-        # Rules with flowbits isset/isnotset (but NOT set/unset/toggle) become packet rules
-        # Note: flowbits:set does NOT change rule type per documentation
-        if any(keyword in content for keyword in ['flowbits:isset', 'flowbits:isnotset', 'iprep:']):
-            return 'SIG_TYPE_PKT'
-        
-        # flowint with isset/notset operations (but not just defining/setting variables)
-        if 'flowint:' in content:
-            # Check if it's an isset/notset operation (these force packet type)
-            if any(op in content for op in ['isset', 'notset']):
-                return 'SIG_TYPE_PKT'
-        
-        # FIFTH: Check for flow keywords
-        # Per documentation Note 3: IP-only or like-ip-only rules with flow keywords become PKT rules
-        # regardless of the flow option (to_server, to_client, etc.)
-        if 'flow:' in content:
-            # Any flow keyword makes this a packet rule (if not already classified above)
-            return 'SIG_TYPE_PKT'
-        
-        # FINALLY: Rules with no special keywords are SIG_TYPE_IPONLY
-        return 'SIG_TYPE_IPONLY'
     
     # Direction-generalized geoip regex (Requirement 5.3 / investigation NEW
     # ITEM B): the existing reuse regex at the shadowing path only matches
@@ -2690,6 +2944,45 @@ class RuleAnalyzer:
         
         higher_rule_type = self.get_suricata_rule_type(higher_priority_rule)
 
+        # UDP first-packet pair (verified live on AWS Network Firewall): an
+        # IP-only udp/ip rule and an application rule for a protocol that runs
+        # over UDP meet on the client's first packet (the query), so the
+        # earlier rule in the file decides.
+        if self._udp_first_packet_pair(higher_priority_rule, lower_priority_rule):
+            special = self._first_packet_or_handshake_finding(
+                upper_rule, lower_rule, upper_line, lower_line,
+                higher_priority_rule, lower_priority_rule,
+                higher_line, lower_line_num, higher_line == upper_line, False,
+                self.get_display_label_for_type(self.get_detailed_suricata_rule_type(higher_priority_rule)),
+                variables, udp_pair=True)
+            if special is None or special[0] is None:
+                return None
+            finding, sev = special
+            return tag_finding(finding, Category.PROTOCOL_LAYERING, sev)
+
+        # Packet pass above an application-layer drop (verified live on AWS
+        # Network Firewall): the pass covers each packet it matches, including
+        # the one that carries the application data, so the drop never acts
+        # on that traffic. With the drop earlier in the file the drop decides
+        # that packet, so there is no finding.
+        if (higher_rule_type == 'SIG_TYPE_PKT'
+                and self._pkt_pass_matches_client_data(higher_priority_rule)
+                and (lower_priority_rule.action or '').lower() in ('drop', 'reject')
+                and self.get_detailed_suricata_rule_type(lower_priority_rule) in _APP_DROP_TYPES
+                and not self._acts_on_server_data(lower_priority_rule)):
+            if higher_line != upper_line:
+                return None
+            covers = self._pass_covers_drop(higher_priority_rule, lower_priority_rule, variables)
+            made = self._packet_pass_app_drop_finding(
+                upper_rule, lower_rule, upper_line, lower_line,
+                higher_priority_rule, lower_priority_rule, higher_line, lower_line_num, covers)
+            # A Critical shadowing finding for the same pair is kept instead
+            # (see _deduplicate_protocol_layering_conflicts).
+            self._packet_pass_meta().add(id(made))
+            if covers:
+                return tag_finding(made, Category.PROTOCOL_LAYERING, Severity.WARNING)
+            return tag_finding(made, Category.PROTOCOL_LAYERING, Severity.INFORMATIONAL)
+
         # Handshake drop (verified live on AWS Network Firewall): a packet-level
         # drop/reject whose only option is a flow keyword without
         # 'established' (e.g. flow:to_server) matches the TCP handshake
@@ -2701,24 +2994,42 @@ class RuleAnalyzer:
         # deliberately narrow block (one destination IP) is not reported.
         handshake_drop = (higher_rule_type == 'SIG_TYPE_PKT'
                           and self._pkt_rule_acts_on_handshake(higher_priority_rule))
+        address_level_drop = handshake_drop and self._static_facts(higher_priority_rule).address_level
+        geoip_handshake_drop = address_level_drop or (
+            handshake_drop and self._geoip_flow_handshake(higher_priority_rule))
         if handshake_drop:
             if not self._networks_cover(higher_priority_rule, lower_priority_rule, variables):
-                return None
+                # An address-level drop without a direction of its own also
+                # matches the server's handshake reply (reversed or <> header).
+                if not (address_level_drop and self._networks_cover_reversed(
+                        higher_priority_rule, lower_priority_rule, variables)):
+                    return None
         else:
             # Check if higher priority rule is SIGNIFICANTLY broader than lower priority rule
             # This is critical - we only flag if the shadowing is meaningful
             if not self.is_significantly_broader(higher_priority_rule, lower_priority_rule):
                 return None
 
-            # PKT rules with flow keywords (like flow:established) are more
-            # constrained and typically work correctly with app-layer rules.
-            # Handshake drops were handled above; this exemption still covers
-            # packet-level pass/alert rules, 'established' rules and flowbits.
+            # Other packet rules get no inter-type finding: handshake drops
+            # and packet passes above application-layer drops were handled
+            # above. Rules with flow keywords (like flow:established) work
+            # with app-layer rules, and for per-packet keywords (flags,
+            # itype, ttl, dsize, ...) whether a handshake or data packet
+            # matches depends on the value, so no claim is made.
             if higher_rule_type == 'SIG_TYPE_PKT':
-                if self.has_flow_keywords(higher_priority_rule):
-                    return None  # Flow keywords help mitigate the issue
+                return None
         # If it's IPONLY (no keywords), we continue to flag it
         
+        # An IP-only rule against a packet rule with a per-packet keyword
+        # (itype, flags, ttl, ...): whether that rule matches the IP-only
+        # rule's first packet in a direction depends on the value, so no
+        # claim is made (live R7s: an itype pass above an IP-only reply drop
+        # passes the reply).
+        if (higher_rule_type == 'SIG_TYPE_IPONLY'
+                and self.get_detailed_suricata_rule_type(lower_priority_rule) == 'SIG_TYPE_PKT'
+                and self._has_per_packet_keyword(lower_priority_rule)):
+            return None
+
         # ------------------------------------------------------------------
         # Informational-layering reframe (Requirements 4, 5, 6) and
         # file-order-aware suggestions (Requirement 8).
@@ -2750,6 +3061,21 @@ class RuleAnalyzer:
                 # so the higher rule genuinely shadows it -> not informational.
                 informational = False
 
+        # geoip handshake drops (user decision 2026-12-25):
+        # * against a drop or reject there is no finding: both block, and the
+        #   lower rule still acts on the traffic the geoip rule does not match
+        #   (for example the excluded countries of geoip:any,!CA,!US);
+        # * a positive country list blocks only that country's traffic, which
+        #   is what the rule is for, so there is no finding unless the other
+        #   rule is confined to the same countries (then the Warning below).
+        if geoip_handshake_drop:
+            if ((lower_priority_rule.action or '').lower() in ('drop', 'reject')
+                    or (geo == 'positive' and informational and not applayer_enforcement)):
+                # Verified not a conflict: the caller must not fall back to the
+                # traditional layering check for this pair.
+                self._pair_verified_clear = True
+                return None
+
         # True relative file position of the higher-PRIORITY rule.
         higher_priority_is_upper = (higher_line == upper_line)
 
@@ -2759,6 +3085,15 @@ class RuleAnalyzer:
         higher_type_label = self.get_display_label_for_type(self.get_detailed_suricata_rule_type(higher_priority_rule))
 
         def _informational_issue(effect_clause):
+            if geoip_handshake_drop:
+                return (
+                    "{hp} rule at line {hl} ({lbl}) matches the connection's handshake "
+                    "packets, so it acts before the {lp} rule at line {ll} can inspect "
+                    "application data, but only for the specific traffic it matches "
+                    "({eff}); the lower rule still applies to all other traffic. No "
+                    "action is required unless this overlap was unintended."
+                ).format(hp=higher_type_name, hl=self._ln(higher_line), lbl=higher_type_label,
+                         lp=lower_type_name, ll=self._ln(lower_line_num), eff=effect_clause)
             return (
                 "{hp} rule at line {hl} ({lbl}) is processed before {lp} rule "
                 "at line {ll} due to protocol layering, but it pre-empts the "
@@ -2791,6 +3126,54 @@ class RuleAnalyzer:
                 if finding is None:
                     return None
                 return tag_finding(finding, Category.PROTOCOL_LAYERING, sev)
+
+            # An IP-only drop that covers only part of the application rule's
+            # traffic, by port or by transport (live N1, T1 for the handshake
+            # forms): Informational, naming the part it blocks.
+            if (higher_rule_type == 'SIG_TYPE_IPONLY'
+                    and (higher_priority_rule.action or '').lower() in ('drop', 'reject')
+                    and (lower_priority_rule.action or '').lower() in ('pass', 'alert', 'drop', 'reject')):
+                scope = self._drop_coverage(
+                    higher_priority_rule, lower_priority_rule, variables,
+                    addresses_cover=self._networks_cover(higher_priority_rule, lower_priority_rule, variables))
+                if scope is not None:
+                    issue, suggestion = self._ip_only_partial_drop_texts(
+                        higher_type_name, self._ln(higher_line), higher_type_label,
+                        lower_type_name, self._ln(lower_line_num), scope)
+                    return tag_finding({
+                        'upper_rule': upper_rule,
+                        'lower_rule': lower_rule,
+                        'upper_line': upper_line,
+                        'lower_line': lower_line,
+                        'severity': 'protocol_layering',
+                        'issue': issue,
+                        'suggestion': suggestion,
+                    }, Category.PROTOCOL_LAYERING, Severity.INFORMATIONAL)
+
+            # An IP-only pass that covers only part of the application drop's
+            # traffic, by port or by transport (live S7: the pass decides at
+            # the SYN, whatever the file order): Informational, naming the part
+            # it allows.
+            if (higher_rule_type == 'SIG_TYPE_IPONLY'
+                    and (higher_priority_rule.action or '').lower() == 'pass'
+                    and (lower_priority_rule.action or '').lower() in ('drop', 'reject')):
+                parts = self._drop_coverage(higher_priority_rule, lower_priority_rule, variables,
+                                            standard_ports=False, as_parts=True)
+                if parts is not None:
+                    issue, suggestion = self._ip_only_partial_pass_texts(
+                        higher_type_name, self._ln(higher_line), higher_type_label,
+                        lower_type_name, (lower_priority_rule.action or '').lower(),
+                        self._ln(lower_line_num), parts,
+                        self._networks_cover(higher_priority_rule, lower_priority_rule, variables))
+                    return tag_finding({
+                        'upper_rule': upper_rule,
+                        'lower_rule': lower_rule,
+                        'upper_line': upper_line,
+                        'lower_line': lower_line,
+                        'severity': 'protocol_layering',
+                        'issue': issue,
+                        'suggestion': suggestion,
+                    }, Category.PROTOCOL_LAYERING, Severity.INFORMATIONAL)
 
         result = None
 
@@ -2902,8 +3285,8 @@ class RuleAnalyzer:
             return False
         
         # Ports must overlap  
-        if not (self.ports_overlap_loose(rule1.src_port, rule2.src_port) and
-                self.ports_overlap_loose(rule1.dst_port, rule2.dst_port)):
+        if not (self.ports_overlap_loose(rule1.src_port, rule2.src_port, variables) and
+                self.ports_overlap_loose(rule1.dst_port, rule2.dst_port, variables)):
             return False
         
         # Direction must overlap
@@ -2921,12 +3304,22 @@ class RuleAnalyzer:
         return True
     
     def protocols_could_match_same_traffic(self, rule1: SuricataRule, rule2: SuricataRule) -> bool:
-        """Check if two rules' protocol specifications could match the same traffic"""
+        """Check if two rules' protocol specifications could match the same traffic
+
+        The Overlap_Test protocol part (Protocol_Table): ``ip`` overlaps every
+        protocol, ``tcp`` / ``udp`` overlap the application protocols that run
+        over them, two different application protocols never overlap, and a
+        tcp/udp/ip rule with a positive ``app-layer-protocol:X`` is compared as
+        protocol X. The negated ``app-layer-protocol:!X`` form keeps its own
+        handling below.
+        """
         proto1 = rule1.protocol.lower()
         proto2 = rule2.protocol.lower()
+        eff1 = self._overlap_protocol(rule1)
+        eff2 = self._overlap_protocol(rule2)
         
         # Same protocol always matches
-        if proto1 == proto2:
+        if proto1 == proto2 and eff1 == eff2:
             return True
         
         # Different base protocols (TCP vs ICMP vs UDP) cannot match the same traffic
@@ -2960,17 +3353,37 @@ class RuleAnalyzer:
                 # If rule1's protocol is not the excluded protocol, rule2 could match rule1's traffic
                 return True
         
-        # TCP can match HTTP/TLS traffic (application protocols over TCP)
-        if proto1 == 'tcp' and proto2 in ['http', 'tls']:
-            return True
-        if proto2 == 'tcp' and proto1 in ['http', 'tls']:
+        if eff1 == eff2:
             return True
         
         # IP can match any protocol (IP is the base layer for all)
-        if proto1 == 'ip' or proto2 == 'ip':
+        if eff1 == 'ip' or eff2 == 'ip':
             return True
         
+        # tcp / udp match the application protocols that run over them.
+        for low, app in ((eff1, eff2), (eff2, eff1)):
+            if low in ('tcp', 'udp', 'icmp'):
+                transports = _app_transports(app)
+                return transports is not None and low in transports
+        
+        # Two different application protocols, or a protocol not in the table.
         return False
+
+    def _overlap_protocol(self, rule: SuricataRule) -> str:
+        """The protocol a rule is compared as in the overlap test: its protocol
+        field, or X for a tcp/udp/ip rule with a positive app-layer-protocol:X
+        when X runs over the rule's transport (any transport for ip)."""
+        proto = (rule.protocol or '').lower()
+        if proto in ('tcp', 'udp', 'ip'):
+            content = self._keyword_content(rule).lower()
+            if 'app-layer-protocol' in content:
+                match = _POSITIVE_ALP_RE.search(content)
+                if match:
+                    alp = match.group(1)
+                    transports = _app_transports(alp)
+                    if transports is not None and (proto == 'ip' or proto in transports):
+                        return alp
+        return proto
     
     def rule_is_broader_for_type_conflict(self, broader_rule: SuricataRule, specific_rule: SuricataRule) -> bool:
         """Check if one rule is broader than another for type-based conflicts"""
@@ -3068,6 +3481,10 @@ class RuleAnalyzer:
     def check_traditional_protocol_layering(self, upper_rule: SuricataRule, lower_rule: SuricataRule,
                                           upper_line: int, lower_line: int, variables: Dict[str, str]) -> Optional[Dict]:
         """Original protocol layering logic for low-level vs high-level protocols"""
+        # Only rules whose protocols can carry the same traffic (for example
+        # never an icmp or udp rule with a TCP-only application rule).
+        if not self.protocols_could_match_same_traffic(upper_rule, lower_rule):
+            return None
         # PRIMARY CASE: Low-level protocol rule followed by higher-layer protocol rule
         # This is the most problematic because low-level rules process first
         if (self.is_low_level_protocol(upper_rule.protocol) and 
@@ -3211,8 +3628,8 @@ class RuleAnalyzer:
             return False
         
         # Ports must overlap  
-        if not (self.ports_overlap_loose(rule1.src_port, rule2.src_port) and
-                self.ports_overlap_loose(rule1.dst_port, rule2.dst_port)):
+        if not (self.ports_overlap_loose(rule1.src_port, rule2.src_port, variables) and
+                self.ports_overlap_loose(rule1.dst_port, rule2.dst_port, variables)):
             return False
         
         # Direction must overlap
@@ -3316,22 +3733,29 @@ class RuleAnalyzer:
         # If no overlaps found and no exclusions to consider
         return len(parsed_net1['networks']) == 0 and len(parsed_net2['networks']) == 0
     
-    def ports_overlap_loose(self, port1: str, port2: str) -> bool:
-        """Check if two port specifications overlap (looser check)"""
+    def ports_overlap_loose(self, port1: str, port2: str, variables: Dict[str, str] = None) -> bool:
+        """Check if two port specifications overlap (looser check)
+
+        Two specifications overlap when they share at least one port (lists,
+        ranges, open-ended ranges, negations and port variables are read). A
+        form that can't be read counts as "might overlap".
+        """
         if port1 == port2:
             return True
         if port1 == 'any' or port2 == 'any':
             return True
         
-        # For simple port numbers, check for exact match
         try:
+            # For simple port numbers, check for exact match
             if port1.isdigit() and port2.isdigit():
                 return int(port1) == int(port2)
-        except:
-            pass
-        
-        # For complex port specs, assume they might overlap
-        return True
+            ranges1 = self._port_spec_ranges(port1, variables)
+            ranges2 = self._port_spec_ranges(port2, variables)
+        except Exception:
+            return True
+        if ranges1 is None or ranges2 is None:
+            return True
+        return _port_ranges_intersect(ranges1, ranges2)
     
     
     def is_higher_layer_protocol(self, protocol: str) -> bool:
@@ -3496,6 +3920,18 @@ class RuleAnalyzer:
         """
         if (rule.action or '').lower() not in ('drop', 'reject'):
             return False
+        # Address-level drop (a geoip rule without a flow keyword): it matches
+        # every packet whose addresses fit, including the handshake
+        # (verified live on AWS Network Firewall).
+        if ((rule.protocol or '').lower() in ('ip', 'tcp')
+                and self._static_facts(rule).address_level):
+            return True
+        # A geoip drop whose flow option has no 'established' (for example
+        # flow:to_server) matches the client's SYN too, so it blocks before
+        # application-layer rules can match, whatever the file order
+        # (verified live on AWS Network Firewall).
+        if self._geoip_flow_handshake(rule):
+            return True
         if (rule.protocol or '').lower() != 'tcp':
             return False
         names, tokens = self._match_keywords_and_flow(rule)
@@ -3510,6 +3946,21 @@ class RuleAnalyzer:
         if names != {'flow'} or not tokens:
             return False
         return tokens <= {'to_server', 'from_client', 'stateless'}
+
+    def _geoip_flow_handshake(self, rule: SuricataRule) -> bool:
+        """True for an ip/tcp geoip rule whose other matching keywords are
+        IP-only compatible and whose flow option is within to_server,
+        from_client and stateless (no 'established'); flowbits isset makes it
+        conditional, so it does not count."""
+        if (rule.protocol or '').lower() not in ('ip', 'tcp'):
+            return False
+        facts = self._static_facts(rule)
+        rest = facts.names - {'flow', 'flowbits'}
+        if 'geoip' not in rest or not rest <= (IPONLY_COMPATIBLE | {'geoip'}):
+            return False
+        if not facts.flow_tokens or not facts.flow_tokens <= {'to_server', 'from_client', 'stateless'}:
+            return False
+        return not any(op == 'isset' for op, _n in facts.flowbits_ops)
 
     def _pkt_rule_matches_client_first_packet(self, rule: SuricataRule) -> bool:
         """True for a packet rule that matches the client's first packet.
@@ -3544,13 +3995,13 @@ class RuleAnalyzer:
             return True
         return (self.networks_overlap_loose(ip_rule.src_net, pkt_rule.dst_net, variables)
                 and self.networks_overlap_loose(ip_rule.dst_net, pkt_rule.src_net, variables)
-                and self.ports_overlap_loose(ip_rule.src_port, pkt_rule.dst_port)
-                and self.ports_overlap_loose(ip_rule.dst_port, pkt_rule.src_port))
+                and self.ports_overlap_loose(ip_rule.src_port, pkt_rule.dst_port, variables)
+                and self.ports_overlap_loose(ip_rule.dst_port, pkt_rule.src_port, variables))
 
     def _first_packet_or_handshake_finding(self, upper_rule, lower_rule, upper_line, lower_line,
                                            higher_rule, lower_rule_pl, higher_line, lower_line_pl,
                                            higher_is_upper, handshake_drop, higher_label,
-                                           variables):
+                                           variables, udp_pair=False):
         """Verified wording for two inter-type pair shapes.
 
         Returns None when the pair is neither shape (the caller keeps its
@@ -3569,6 +4020,11 @@ class RuleAnalyzer:
         * Handshake drop: a packet-level drop with a non-established flow
           keyword vs an application-layer rule. The drop kills the handshake,
           so file order does not matter.
+        * UDP first-packet pair (``udp_pair``): an IP-only udp/ip rule vs an
+          application rule for a protocol that runs over UDP. They meet on the
+          query, so the earlier rule decides, as for the first-packet pair; the
+          application rule decides the whole flow on the query, so there is no
+          reply clause.
         """
         h_action = (higher_rule.action or '').lower()
         l_action = (lower_rule_pl.action or '').lower()
@@ -3596,6 +4052,45 @@ class RuleAnalyzer:
         if handshake_drop:
             if h_action not in blocking:
                 return None
+            address_level = self._static_facts(higher_rule).address_level
+            # The drop covers only part of the application rule's traffic (by
+            # port or by transport): Informational (live N1, T1).
+            scope = self._drop_coverage(
+                higher_rule, lower_rule_pl, variables,
+                reverse=bool(address_level) and not self._networks_cover(
+                    higher_rule, lower_rule_pl, variables))
+            if scope is not None:
+                if address_level:
+                    made = finding(
+                        "{hp} rule at line {hl} ({lbl}) has no flow keyword, so it drops the "
+                        "handshake packets of {scope} before the {lp} rule at line {ll} can match; "
+                        "line {ll} still applies to all other {lp} traffic. No action is required "
+                        "unless this overlap was unintended.".format(
+                            hp=hp, hl=hl, lbl=higher_label, scope=scope, lp=lp, ll=ll),
+                        "No change is needed if line {hl} is meant to block only that traffic; "
+                        "otherwise narrow line {hl} (for example its country list or addresses) so "
+                        "it no longer matches it.".format(hl=hl))
+                else:
+                    made = finding(
+                        "{hp} rule at line {hl} ({lbl}) has no 'established' flow option, so it "
+                        "drops the handshake packets of {scope} before the {lp} rule at line {ll} "
+                        "can match; line {ll} still applies to all other {lp} traffic. No action is "
+                        "required unless this overlap was unintended.".format(
+                            hp=hp, hl=hl, lbl=higher_label, scope=scope, lp=lp, ll=ll),
+                        "No change is needed if line {hl} is meant to block only that traffic; "
+                        "otherwise add 'established' to the flow option at line {hl} (for example, "
+                        "flow:established,to_server) so it only acts after the handshake.".format(hl=hl))
+                self._handshake_drop_meta()[id(made)] = (higher_rule, lower_rule_pl, higher_line)
+                return (made, Severity.INFORMATIONAL)
+            if address_level:
+                made = self._address_level_handshake_finding(
+                    finding, hp, hl, higher_label, lp, ll, l_action, no_reorder,
+                    " before the {lp} rule at line {ll} can inspect application data".format(
+                        lp=lp, ll=ll))
+                if made is None:
+                    return None
+                self._handshake_drop_meta()[id(made)] = (higher_rule, lower_rule_pl, higher_line)
+                return (made, Severity.WARNING)
             cause = ("{hp} rule at line {hl} ({lbl}) has no 'established' flow option, so it "
                      "drops the connection's handshake packets before the {lp} rule at line {ll} "
                      "can inspect application data").format(hp=hp, hl=hl, lbl=higher_label, lp=lp, ll=ll)
@@ -3619,37 +4114,37 @@ class RuleAnalyzer:
             self._handshake_drop_meta()[id(made)] = (higher_rule, lower_rule_pl, higher_line)
             return (made, Severity.WARNING)
 
-        if (self.get_detailed_suricata_rule_type(higher_rule) != 'SIG_TYPE_IPONLY'
-                or self.get_suricata_rule_type(lower_rule_pl) != 'SIG_TYPE_PKT'
-                or not self._pkt_rule_matches_client_first_packet(lower_rule_pl)):
-            return None
-
-        reply = self._ip_only_rule_matches_reply(higher_rule, lower_rule_pl, variables)
-        # Which servers' replies the IP-only rule can match: those whose
-        # address is in its source range.
-        # For a bidirectional ('<>') IP-only rule whose two sides cover the
-        # packet rule's client and server sides, the reply it matches comes
-        # from the packet rule's servers (narrowed to the IP-only rule's
-        # range when that is smaller).
-        bidir = (higher_rule.direction == '<>'
-                 and self.networks_overlap_loose(higher_rule.src_net, lower_rule_pl.src_net, variables)
-                 and self.networks_overlap_loose(higher_rule.dst_net, lower_rule_pl.dst_net, variables))
-        if bidir:
-            if self.is_network_equal_or_broader(higher_rule.dst_net, lower_rule_pl.dst_net, variables):
-                server_side = lower_rule_pl.dst_net
-            else:
-                server_side = higher_rule.dst_net
+        if udp_pair:
+            # The application rule decides the whole flow on the query, so an
+            # IP-only rule's look at the reply does not block a flow it passed
+            # (live V4, V5).
+            reply = False
+            reply_servers = ''
+            # An ip rule still acts on the TCP part of a dual-transport
+            # protocol at the SYN, whatever the file order (live W1, W4).
+            tcp_part = ((higher_rule.protocol or '').lower() == 'ip'
+                        and self._overlap_protocol(lower_rule_pl) in _DUAL_APPS)
         else:
-            server_side = higher_rule.src_net
-        if (server_side or '').strip().lower() == 'any':
-            reply_servers = ("from any server" if bidir
-                             else "from any server (its source is 'any')")
-        else:
-            reply_servers = "from servers in {srv}".format(srv=server_side)
+            if (self.get_detailed_suricata_rule_type(higher_rule) != 'SIG_TYPE_IPONLY'
+                    or self.get_suricata_rule_type(lower_rule_pl) != 'SIG_TYPE_PKT'
+                    or not self._pkt_rule_matches_client_first_packet(lower_rule_pl)):
+                return None
+            reply = self._ip_only_rule_matches_reply(higher_rule, lower_rule_pl, variables)
+            reply_servers = self._reply_servers(higher_rule, lower_rule_pl, variables)
+            tcp_part = False
 
         # IP-only drop/reject vs packet pass.
         if h_action in blocking and l_action == 'pass':
             if not higher_is_upper:
+                if tcp_part:
+                    # UDP: the earlier pass decides the query. TCP: the ip
+                    # drop blocks the SYN (live W1).
+                    scope = self._drop_coverage(
+                        higher_rule, lower_rule_pl, variables, transport='tcp',
+                        addresses_cover=self._networks_cover(higher_rule, lower_rule_pl, variables))
+                    issue, suggestion = self._ip_only_partial_drop_texts(
+                        hp, hl, higher_label, lp, ll, scope)
+                    return (finding(issue, suggestion), Severity.INFORMATIONAL)
                 # The earlier pass decides the client's first packet.
                 if not reply:
                     return (None, None)
@@ -3661,6 +4156,22 @@ class RuleAnalyzer:
                     "If those servers should be reachable, narrow line {hl} so it does not "
                     "match their replies; otherwise leave as-is if intended.".format(hl=hl)),
                     Severity.WARNING)
+            if udp_pair:
+                scope = self._drop_coverage(
+                    higher_rule, lower_rule_pl, variables,
+                    addresses_cover=self._networks_cover(higher_rule, lower_rule_pl, variables))
+                if scope is not None:
+                    move = self._move_advice(lower_line_pl, higher_line)
+                    return (finding(
+                        "{hp} rule at line {hl} ({lbl}) is {earlier} than the {lp} pass rule at "
+                        "line {ll}, so it decides the client's first packet of {scope} and blocks "
+                        "those flows; line {ll} still applies to all other {lp} traffic. No action "
+                        "is required unless this overlap was unintended.".format(
+                            hp=hp, hl=hl, lbl=higher_label, earlier=earlier, lp=lp, ll=ll, scope=scope),
+                        "No change is needed if line {hl} is meant to block only that traffic; "
+                        "otherwise {move} so the pass decides the client's first packet.".format(
+                            hl=hl, move=move[0].lower() + move[1:])),
+                        Severity.INFORMATIONAL)
             suggestion = (self._move_advice(lower_line_pl, higher_line)
                           + " so the pass decides the client's first packet.")
             if reply:
@@ -3679,12 +4190,24 @@ class RuleAnalyzer:
         # IP-only pass vs packet drop/reject.
         if h_action == 'pass' and l_action in blocking:
             if not higher_is_upper:
+                if tcp_part:
+                    # UDP: the earlier drop decides the query. TCP: the ip
+                    # pass allows the SYN and the whole flow (live W4).
+                    parts = self._drop_coverage(higher_rule, lower_rule_pl, variables, transport='tcp',
+                                                standard_ports=False, as_parts=True)
+                    issue, suggestion = self._ip_only_partial_pass_texts(
+                        hp, hl, higher_label, lp, l_action, ll, parts,
+                        self._networks_cover(higher_rule, lower_rule_pl, variables))
+                    return (finding(issue, suggestion), Severity.INFORMATIONAL)
                 # The earlier drop decides the client's first packet.
                 return (None, None)
             pass_covers_drop = (
                 self._networks_cover(higher_rule, lower_rule_pl, variables)
                 and self.is_port_equal_or_broader(higher_rule.src_port, lower_rule_pl.src_port, variables)
                 and self.is_port_equal_or_broader(higher_rule.dst_port, lower_rule_pl.dst_port, variables))
+            if udp_pair:
+                pass_covers_drop = (pass_covers_drop
+                                    and self.is_equal_or_broader_protocol(higher_rule, lower_rule_pl))
             if not pass_covers_drop:
                 # Allow-specific-then-deny-the-rest: the drop still applies to
                 # all traffic the pass does not match.
@@ -3696,15 +4219,19 @@ class RuleAnalyzer:
                     "No change is needed if line {hl} is an intended exception to line {ll}; "
                     "otherwise narrow line {hl}.".format(hl=hl, ll=ll)),
                     Severity.INFORMATIONAL)
-            return (finding(
+            made = finding(
                 "{hp} pass rule at line {hl} ({lbl}) is {earlier} than the {lp} {act} "
                 "rule at line {ll}, so it decides the client's first packet and allows the whole "
                 "flow; the rule at line {ll} never acts on it, potentially allowing traffic "
                 "that should be blocked".format(
                     hp=hp, hl=hl, lbl=higher_label, lp=lp, act=l_action, ll=ll, earlier=earlier),
                 (self._move_advice(lower_line_pl, higher_line)
-                 + " so it decides the client's first packet, or leave as-is if intended.")),
-                Severity.WARNING)
+                 + " so it decides the client's first packet, or leave as-is if intended."))
+            if udp_pair:
+                # A Critical shadowing finding for the same pair is kept
+                # instead; its fix (move the drop above) works on UDP (live V3).
+                self._packet_pass_meta().add(id(made))
+            return (made, Severity.WARNING)
 
         # IP-only drop/reject vs packet alert (either order).
         if h_action in blocking and l_action == 'alert':
@@ -3720,6 +4247,21 @@ class RuleAnalyzer:
 
         # IP-only drop/reject vs packet drop/reject (either order).
         if h_action in blocking and l_action in blocking:
+            if udp_pair:
+                # The IP-only drop covers only part of the application drop's
+                # traffic: nothing is lost, line ll still acts on the rest.
+                scope = self._drop_coverage(
+                    higher_rule, lower_rule_pl, variables,
+                    addresses_cover=self._networks_cover(higher_rule, lower_rule_pl, variables))
+                if scope is not None:
+                    return (finding(
+                        "Both rules match the client's first packet of {scope}; the {hp} rule at line "
+                        "{hl} ({lbl}) blocks those flows, so line {ll} adds nothing for that traffic; "
+                        "line {ll} still applies to all other {lp} traffic.".format(
+                            scope=scope, hp=hp, hl=hl, lbl=higher_label, ll=ll, lp=lp),
+                        "No change is needed if the overlap is intended; otherwise narrow line {hl} so "
+                        "it does not match {scope}.".format(hl=hl, scope=scope)),
+                        Severity.INFORMATIONAL)
             return (finding(
                 "Both rules match the client's first packet; the {hp} rule at line {hl} ({lbl}) "
                 "then blocks the whole flow, making the rule at line {ll} redundant".format(
@@ -3730,6 +4272,394 @@ class RuleAnalyzer:
 
         return None
 
+    def _reply_servers(self, drop_rule, pkt_rule, variables) -> str:
+        """Which servers' replies ``drop_rule`` can match ("from servers in X").
+
+        Those whose address is in its source range. For a bidirectional
+        ('<>') rule whose two sides cover the packet rule's client and server
+        sides, the reply it matches comes from the packet rule's servers
+        (narrowed to the drop rule's range when that is smaller).
+        """
+        bidir = (drop_rule.direction == '<>'
+                 and self.networks_overlap_loose(drop_rule.src_net, pkt_rule.src_net, variables)
+                 and self.networks_overlap_loose(drop_rule.dst_net, pkt_rule.dst_net, variables))
+        if bidir:
+            if self.is_network_equal_or_broader(drop_rule.dst_net, pkt_rule.dst_net, variables):
+                server_side = pkt_rule.dst_net
+            else:
+                server_side = drop_rule.dst_net
+        else:
+            server_side = drop_rule.src_net
+        if (server_side or '').strip().lower() == 'any':
+            return ("from any server" if bidir
+                    else "from any server (its source is 'any')")
+        return "from servers in {srv}".format(srv=server_side)
+
+    def _networks_cover_reversed(self, broader: SuricataRule, narrower: SuricataRule,
+                                 variables: Dict[str, str]) -> bool:
+        """``broader``'s source covers ``narrower``'s destination and its
+        destination covers ``narrower``'s source (the reply direction)."""
+        return (self.is_network_equal_or_broader(broader.src_net, narrower.dst_net, variables)
+                and self.is_network_equal_or_broader(broader.dst_net, narrower.src_net, variables))
+
+    def _pkt_pass_matches_client_data(self, rule: SuricataRule) -> bool:
+        """True for a packet pass that can match the client's data packet:
+        an address-level pass, or a pass whose matching keywords are a flow
+        option (to_server, from_client, established, stateless) plus IP-only
+        compatible keywords and set-only flowbits. Not for conditional
+        (flowbits isset/isnotset) passes."""
+        if (rule.action or '').lower() != 'pass':
+            return False
+        facts = self._rule_facts(rule)
+        if facts.sig_type != 'SIG_TYPE_PKT' or facts.conditional:
+            return False
+        # xbits / hostbits conditions are treated like flowbits isset/isnotset.
+        if _STATE_CONDITION_RE.search(self._keyword_text(rule).lower()):
+            return False
+        if facts.address_level:
+            return True
+        if 'flow' not in facts.names or not facts.flow_tokens:
+            return False
+        if not facts.flow_tokens <= {'to_server', 'from_client', 'established', 'stateless'}:
+            return False
+        if any(op != 'set' for op, _n in facts.flowbits_ops):
+            return False
+        return facts.names - {'flow', 'flowbits'} <= IPONLY_COMPATIBLE
+
+    def _acts_on_server_data(self, rule: SuricataRule) -> bool:
+        """True for a rule that inspects the server's packets: a to_client /
+        from_server flow option, or a buffer only the server sends (for
+        example tls.cert_issuer or http.stat_code). A pass on the client's
+        packets never covers those packets."""
+        facts = self._static_facts(rule)
+        if facts.flow_tokens & {'to_client', 'from_server'}:
+            return True
+        content = self._keyword_content(rule).lower()
+        return any(buffer in content for buffer in _SERVER_BUFFERS)
+
+    def _has_per_packet_keyword(self, rule: SuricataRule) -> bool:
+        """True when a packet-header keyword (itype, flags, ttl, dsize, ...)
+        decides which packets match: a matching keyword other than flow,
+        the state keywords (flowbits, flowint, iprep) and the IP-only
+        compatible keywords."""
+        rest = self._static_facts(rule).names - {'flow', 'flowbits', 'flowint', 'iprep'}
+        return not rest <= IPONLY_COMPATIBLE
+
+    @staticmethod
+    def _app_data_name(protocol: str) -> str:
+        return _APP_DATA_NAMES.get((protocol or '').lower(), "application data")
+
+    def _udp_first_packet_pair(self, ip_rule: SuricataRule, app_rule: SuricataRule) -> bool:
+        """True for an IP-only udp/ip rule and an application rule whose
+        protocol runs over UDP: they meet on the client's first packet (live
+        U8, U9, V1-V3, W1-W4 for dns). An ip rule pairs with the UDP-only
+        protocols and the dual-transport protocols whose usual transport is
+        UDP (dns, nfs). A udp rule also pairs with krb5 and dcerpc over UDP,
+        by analogy with dns (not live-verified for those protocols). An
+        application rule that inspects the server's packets is left to the
+        existing checks."""
+        if self.get_suricata_rule_type(ip_rule) != 'SIG_TYPE_IPONLY':
+            return False
+        ip_proto = (ip_rule.protocol or '').lower()
+        if ip_proto not in ('udp', 'ip'):
+            return False
+        if self.get_suricata_rule_type(app_rule) != 'SIG_TYPE_APPLAYER':
+            return False
+        proto = self._overlap_protocol(app_rule)
+        if not (proto in _UDP_ONLY_APPS or _USUAL_TRANSPORT.get(proto) == 'udp'
+                or (ip_proto == 'udp' and proto in _DUAL_APPS)):
+            return False
+        return not self._acts_on_server_data(app_rule)
+
+    def _drop_coverage(self, drop: SuricataRule, app: SuricataRule, variables: Dict[str, str],
+                       transport: Optional[str] = None, reverse: bool = False,
+                       standard_ports: bool = True, as_parts: bool = False,
+                       addresses_cover: bool = True):
+        """None when ``drop`` covers the application rule's traffic, otherwise
+        the part it covers, for finding text ("SSH traffic to port 25",
+        "DNS over TCP", "DNS over TCP to port 5353") (Partial_Coverage).
+
+        Transport part: a tcp or udp drop covers only that transport of a
+        dual-transport protocol; the usual transport counts as covering
+        (live T1). ``transport`` forces it (the TCP part of an ip rule).
+        Port part: the drop covers the application rule's destination ports,
+        or shares one of the protocol's well-known ports with them (live
+        N1). ``reverse`` compares the drop's source port (a drop that matches
+        the server's packets). A form that can't be read counts as covering.
+        Only application protocols in the Protocol_Table are compared.
+        ``standard_ports=False`` is for a pass rule: a pass on only some of
+        the drop's ports (even its well-known port) leaves the drop acting on
+        the others. ``as_parts=True`` returns (protocol name, transport or
+        None, ports or None) instead of the phrase. ``addresses_cover=False``
+        (the drop covers fewer addresses than the application rule) makes the
+        phrase "the ... traffic it matches", so the text does not suggest that
+        all of that protocol's traffic is affected.
+        """
+        app_proto = self._overlap_protocol(app)
+        if _app_transports(app_proto) is None:
+            return None
+        part = None
+        if transport is not None:
+            part = transport.upper()
+        else:
+            drop_proto = (drop.protocol or '').lower()
+            if (app_proto in _DUAL_APPS and drop_proto in ('tcp', 'udp')
+                    and drop_proto != _USUAL_TRANSPORT[app_proto]):
+                part = drop_proto.upper()
+        drop_port = drop.src_port if reverse else drop.dst_port
+        ports = None
+        drop_ranges = self._port_spec_ranges(drop_port, variables)
+        app_ranges = self._port_spec_ranges(app.dst_port, variables)
+        if (drop_ranges is not None and app_ranges is not None
+                and not _port_ranges_contain(drop_ranges, app_ranges)
+                and not (standard_ports and any(
+                    _port_in_ranges(port, drop_ranges) and _port_in_ranges(port, app_ranges)
+                    for port in _STANDARD_PORTS.get(app_proto, ())))):
+            ports = (drop_port or '').strip()
+        name = app_proto.upper()
+        if as_parts:
+            return (name, part, ports) if (part or ports) else None
+        if not addresses_cover and (part or ports):
+            kind = "{0} over {1}".format(name, part) if part else name
+            return "the {0} traffic it matches".format(kind) + (
+                " to port {0}".format(ports) if ports else "")
+        if part and ports:
+            return "{0} over {1} to port {2}".format(name, part, ports)
+        if part:
+            return "{0} over {1}".format(name, part)
+        if ports:
+            return "{0} traffic to port {1}".format(name, ports)
+        return None
+
+    @staticmethod
+    def _ip_only_partial_pass_texts(hp, hl, lbl, lp, act, ll, parts, addresses_cover):
+        """Issue and suggestion for an IP-only pass that allows only part of
+        the application drop's traffic on the connection's first packet.
+
+        ``parts`` is (protocol name, transport, ports) from _drop_coverage.
+        When the pass's addresses do not cover the drop's, the scope says
+        "the ... traffic it matches", so the text does not suggest that all
+        of that protocol's traffic to the port is allowed.
+        """
+        name, transport, ports = parts
+        kind = "{0} over {1}".format(name, transport) if transport else name
+        if addresses_cover:
+            if transport:
+                scope = kind + (" to port {0}".format(ports) if ports else "")
+            else:
+                scope = "{0} traffic to port {1}".format(name, ports)
+            target = scope
+        else:
+            scope = "the {0} traffic it matches".format(kind) + (
+                " to port {0}".format(ports) if ports else "")
+            target = "that {0} traffic".format(kind)
+        return (
+            "{hp} pass rule at line {hl} ({lbl}) allows {scope} on the connection's first packet, "
+            "before the {lp} {act} rule at line {ll} can match, so line {ll} never acts on that "
+            "traffic; line {ll} still applies to all other {lp} traffic.".format(
+                hp=hp, hl=hl, lbl=lbl, scope=scope, lp=lp, act=act, ll=ll),
+            "No change is needed if line {hl} is an intended exception to line {ll}; otherwise "
+            "narrow line {hl} so it does not match {target}.".format(hl=hl, ll=ll, target=target))
+
+    @staticmethod
+    def _ip_only_partial_drop_texts(hp, hl, lbl, lp, ll, scope):
+        """Issue and suggestion for an IP-only drop that blocks only part of
+        the application rule's traffic on the connection's first packet."""
+        return (
+            "{hp} rule at line {hl} ({lbl}) blocks {scope} on the connection's first packet, "
+            "before the {lp} rule at line {ll} can match; line {ll} still applies to all other "
+            "{lp} traffic. No action is required unless this overlap was unintended.".format(
+                hp=hp, hl=hl, lbl=lbl, scope=scope, lp=lp, ll=ll),
+            "No change is needed if line {hl} is meant to block only that traffic; otherwise "
+            "narrow line {hl} so it does not match it.".format(hl=hl))
+
+    def _pass_covers_drop(self, pass_rule: SuricataRule, drop_rule: SuricataRule,
+                          variables: Dict[str, str]) -> bool:
+        """True when the packet pass matches all of the drop's traffic: its
+        protocol, networks and ports equal or contain the drop's, and it has
+        no matching keyword besides its flow option (a geoip or ip_proto pass
+        matches only part of the traffic). A tcp pass covers only DNS over
+        TCP, so not a dns drop (live T2)."""
+        facts = self._static_facts(pass_rule)
+        if facts.names - {'flow', 'flowbits'}:
+            return False
+        if not self.is_equal_or_broader_protocol(pass_rule, drop_rule):
+            return False
+        return (self._networks_cover(pass_rule, drop_rule, variables)
+                and self.is_port_equal_or_broader(pass_rule.src_port, drop_rule.src_port, variables)
+                and self.is_port_equal_or_broader(pass_rule.dst_port, drop_rule.dst_port, variables))
+
+    def _packet_pass_meta(self):
+        """Per-run registry: id() of covering packet-pass findings (design 3.1a)."""
+        meta = getattr(self, '_packet_pass_findings', None)
+        if meta is None:
+            meta = set()
+            self._packet_pass_findings = meta
+        return meta
+
+    def _packet_pass_app_drop_finding(self, upper_rule, lower_rule, upper_line, lower_line,
+                                      pass_rule, drop_rule, p_line, d_line, covers=True) -> Dict:
+        """Packet pass earlier than an application-layer drop (design 3.1a).
+
+        ``covers``: the pass matches all of the drop's traffic (Warning text);
+        otherwise the drop still applies to all other traffic (Informational
+        text, an intended exception is the usual case).
+        """
+        act = (drop_rule.action or '').lower()
+        p = self._ln(p_line)
+        d = self._ln(d_line)
+        head = ("{pp} pass rule at line {p} ({lbl}) is {earlier} than the {dp} {act} rule at "
+                "line {d}. A packet-level pass covers each packet it matches, including the "
+                "packet that carries the {data} line {d} inspects, so line {d} never acts on ").format(
+                    pp=pass_rule.protocol.upper(), p=p,
+                    lbl=self.get_display_label_for_type(self.get_detailed_suricata_rule_type(pass_rule)),
+                    earlier=self._earlier(p_line, d_line), dp=drop_rule.protocol.upper(), act=act,
+                    d=d, data=self._app_data_name(drop_rule.protocol))
+        move = self._move_advice(d_line, p_line)
+        if covers:
+            issue = head + ("traffic both rules match, potentially allowing traffic that should be "
+                            "blocked")
+            suggestion = ("{move} so the {act} is checked first on that packet, or narrow line {p} so "
+                          "it does not match this traffic, or leave as-is if intended.").format(
+                              move=move, act=act, p=p)
+        else:
+            issue = head + ("the traffic line {p} matches; line {d} still applies to all other "
+                            "traffic").format(p=p, d=d)
+            suggestion = ("No change is needed if line {p} is an intended exception to line {d}; "
+                          "otherwise {move} so the {act} is checked first on that packet, or narrow "
+                          "line {p}.").format(p=p, d=d, move=move[0].lower() + move[1:], act=act)
+        return {
+            'upper_rule': upper_rule,
+            'lower_rule': lower_rule,
+            'upper_line': upper_line,
+            'lower_line': lower_line,
+            'severity': 'protocol_layering',
+            'issue': issue,
+            'suggestion': suggestion,
+        }
+
+    @staticmethod
+    def _address_level_handshake_finding(finding, hp, hl, lbl, lp, ll, l_action, no_reorder,
+                                         before_clause):
+        """Handshake finding for an address-level (geoip) drop: the cause and
+        suggestion texts of design 3.1(b), or None for an unhandled action."""
+        cause = ("{hp} rule at line {hl} ({lbl}) has no flow keyword, so it matches the "
+                 "connection's handshake packets and drops them{before}").format(
+                     hp=hp, hl=hl, lbl=lbl, before=before_clause)
+        narrow = ("{nr}; narrow line {hl} (for example its country list or addresses) so it no "
+                  "longer matches this traffic, or leave as-is if intended.").format(nr=no_reorder, hl=hl)
+        if l_action == 'pass':
+            return finding(cause + ", potentially blocking traffic that should be allowed", narrow)
+        if l_action == 'alert':
+            return finding(cause + ", preventing alerts from being generated", narrow)
+        if l_action in ('drop', 'reject'):
+            return finding(cause + ", making the rule at line {ll} redundant".format(ll=ll),
+                           "{nr}. Remove line {ll}, or narrow line {hl}, or leave as-is if "
+                           "intended.".format(nr=no_reorder, ll=ll, hl=hl))
+        return None
+
+    def _packet_pair_finding(self, upper_rule, lower_rule, upper_line, lower_line, variables):
+        """An address-level (geoip) drop D against another packet rule O
+        (design 3.2; live-verified GA1, GA2, G9-G11).
+
+        Returns None when the pair is not this shape, ``(None, None)`` when it
+        is verified not to conflict, or ``(finding, Severity)``.
+        """
+        blocking = ('drop', 'reject')
+        for d_rule, d_line, o_rule, o_line in ((upper_rule, upper_line, lower_rule, lower_line),
+                                               (lower_rule, lower_line, upper_rule, upper_line)):
+            if ((d_rule.action or '').lower() in blocking
+                    and self._static_facts(d_rule).address_level
+                    and self.get_detailed_suricata_rule_type(o_rule) == 'SIG_TYPE_PKT'):
+                break
+        else:
+            return None
+        if not self.rules_could_match_same_traffic(d_rule, o_rule, variables):
+            return None
+        if not self._networks_cover(d_rule, o_rule, variables):
+            return None
+
+        o_facts = self._rule_facts(o_rule)
+        o_action = (o_rule.action or '').lower()
+        dp = d_rule.protocol.upper()
+        op_ = o_rule.protocol.upper()
+        d = self._ln(d_line)
+        o = self._ln(o_line)
+        lbl = self.get_display_label_for_type(self.get_detailed_suricata_rule_type(d_rule))
+        no_reorder = self._no_reorder(d_line, o_line)
+
+        def finding(issue, suggestion):
+            return {
+                'upper_rule': upper_rule,
+                'lower_rule': lower_rule,
+                'upper_line': upper_line,
+                'lower_line': lower_line,
+                'severity': 'protocol_layering',
+                'issue': issue,
+                'suggestion': suggestion,
+            }
+
+        # A positive country list blocks only that country's traffic, which is
+        # what the rule is for; against another drop or reject nothing is lost
+        # (user decision 2026-12-25).
+        if self._positive_geoip_partial(d_rule, o_rule) or o_action in blocking:
+            return (None, None)
+
+        # O needs an established connection: the handshake never completes
+        # (either file order; GA1).
+        if 'established' in o_facts.flow_tokens:
+            made = self._address_level_handshake_finding(
+                finding, dp, d, lbl, op_, o, o_action, no_reorder,
+                ("; the connection never becomes established, so the {op} {act} rule at line "
+                 "{o}, which needs an established connection, never sees this traffic").format(
+                     op=op_, act=o_action, o=o))
+            if made is None:
+                return (None, None)
+            self._handshake_drop_meta()[id(made)] = (d_rule, o_rule, d_line)
+            return (made, Severity.WARNING)
+
+        # O is a pass that matches the client's first packet (G9, G10, G11).
+        if o_action == 'pass' and self._pkt_rule_matches_client_first_packet(o_rule):
+            if d_line < o_line:
+                return (finding(
+                    "{dp} rule at line {d} ({lbl}) is {earlier} than the {op} pass rule at line "
+                    "{o} and matches the same client packets, so it drops them before the pass "
+                    "is reached, potentially blocking traffic that should be allowed".format(
+                        dp=dp, d=d, lbl=lbl, earlier=self._earlier(d_line, o_line), op=op_, o=o),
+                    self._move_advice(o_line, d_line)
+                    + " so the pass is checked first on each packet. Or leave as-is if intended."),
+                    Severity.WARNING)
+            if not self._ip_only_rule_matches_reply(d_rule, o_rule, variables):
+                return (None, None)
+            return (finding(
+                "{op} pass rule at line {o} is {earlier} and allows the client's first packet, "
+                "but the {dp} rule at line {d} ({lbl}) also matches the replies {srv}, so those "
+                "flows are still blocked".format(
+                    op=op_, o=o, earlier=self._earlier(d_line, o_line), dp=dp, d=d, lbl=lbl,
+                    srv=self._reply_servers(d_rule, o_rule, variables)),
+                "If those servers should be reachable, narrow line {d} so it does not match "
+                "their replies; otherwise leave as-is if intended.".format(d=d)),
+                Severity.WARNING)
+
+        # O is an alert on the same packets: it still logs (GA2).
+        if o_action == 'alert':
+            return (None, None)
+        return None
+
+    def _positive_geoip_partial(self, geo_rule, other_rule) -> bool:
+        """True when ``geo_rule`` has a positive country list (no negation)
+        and ``other_rule`` is not confined to the same or a subset of those
+        countries, so the geoip rule pre-empts it only for part of its
+        traffic (the informational reframe)."""
+        if self._geoip_specificity(geo_rule) != 'positive':
+            return False
+        mine = self._geoip_positive_countries(self._rule_full_content(geo_rule))
+        theirs = self._geoip_positive_countries(self._rule_full_content(other_rule))
+        if (theirs and self._geoip_specificity(other_rule) != 'negated'
+                and theirs.issubset(mine)):
+            return False
+        return True
+
     def _handshake_drop_meta(self):
         """Per-run registry: id(finding) -> (drop_rule, app_rule, drop_line)."""
         meta = getattr(self, '_handshake_drop_findings', None)
@@ -3738,14 +4668,21 @@ class RuleAnalyzer:
             self._handshake_drop_findings = meta
         return meta
 
-    def _pass_can_decide_first_packet(self, rule: SuricataRule) -> bool:
+    def _pass_can_decide_first_packet(self, rule: SuricataRule, drop_rule: SuricataRule = None) -> bool:
         """True for a pass rule that can decide a flow's first client packet:
-        an IP-only pass, or a packet pass whose only matching option is a
-        flow keyword without 'established'."""
+        an IP-only pass, or a packet pass on ip/tcp/udp/icmp whose only
+        matching option is a flow keyword without 'established'. An
+        application-protocol pass never does (it can't match the SYN; live
+        S2, K1). With ``drop_rule``, the pass must also be able to see the
+        drop's traffic (protocol part of the overlap test)."""
         if (rule.action or '').lower() != 'pass':
             return False
-        if self.get_detailed_suricata_rule_type(rule) == 'SIG_TYPE_IPONLY':
+        if drop_rule is not None and not self.protocols_could_match_same_traffic(rule, drop_rule):
+            return False
+        if self.get_detailed_suricata_rule_type(rule) in ('SIG_TYPE_IPONLY', 'SIG_TYPE_LIKE_IPONLY'):
             return True
+        if (rule.protocol or '').lower() not in _LOW_LEVEL_PROTOCOLS:
+            return False
         names, tokens = self._match_keywords_and_flow(rule)
         if names != {'flow'} or not tokens:
             return False
@@ -3777,7 +4714,7 @@ class RuleAnalyzer:
             for r in actual:
                 if rules.index(r) + 1 >= drop_line:
                     break
-                if (self._pass_can_decide_first_packet(r)
+                if (self._pass_can_decide_first_packet(r, drop_rule)
                         and self.networks_and_ports_overlap(r, drop_rule, variables)
                         and self.networks_and_ports_overlap(r, app_rule, variables)):
                     shielded = True
@@ -3818,10 +4755,28 @@ class RuleAnalyzer:
         """
         if not conflicts['protocol_layering']:
             return  # No protocol layering conflicts to check against
+
+        # A covering packet pass above an application-layer drop that the
+        # shadowing check already reports as Critical: keep the Critical
+        # finding (the drop never acts) and drop the protocol-layering one.
+        packet_pass = self._packet_pass_meta()
+        if packet_pass:
+            critical_pairs = {(c['upper_line'], c['lower_line']) for c in conflicts['critical']}
+            conflicts['protocol_layering'] = [
+                c for c in conflicts['protocol_layering']
+                if not (id(c) in packet_pass
+                        and (c['upper_line'], c['lower_line']) in critical_pairs)]
+            packet_pass.clear()
+            if not conflicts['protocol_layering']:
+                return
         
-        # Create a set of rule pairs involved in protocol layering conflicts
+        # Create a set of rule pairs involved in protocol layering conflicts.
+        # An Informational protocol-layering finding never replaces a Critical
+        # or Warning shadowing finding (it would silently downgrade it).
         protocol_layering_pairs = set()
         for conflict in conflicts['protocol_layering']:
+            if conflict.get('sev') is Severity.INFORMATIONAL:
+                continue
             upper_line = conflict['upper_line']
             lower_line = conflict['lower_line']
             # Store both orderings since conflicts can be detected in either direction
@@ -4233,9 +5188,13 @@ class RuleAnalyzer:
             if rule.action.lower() not in ['drop', 'reject']:
                 continue
             
-            # Check if rule contains flow:established (quoted values masked)
-            full_content = self._keyword_text(rule)
-            if 'flow:established' not in full_content.lower() and 'flow: established' not in full_content.lower():
+            # flow:established in any token order or spacing (quoted values
+            # masked). A reply rule (to_client / from_server) acts on the
+            # replies, which are established, so it works (live-verified).
+            flow_tokens = self.extract_flow_keywords(self._keyword_text(rule).lower())
+            if 'established' not in flow_tokens:
+                continue
+            if flow_tokens & {'to_client', 'from_server'}:
                 continue
             
             # This is a problematic pattern - UDP/ICMP drop/reject with flow:established
@@ -4575,15 +5534,38 @@ class RuleAnalyzer:
             # Check for both established and not_established
             if 'established' in flow_keywords and 'not_established' in flow_keywords:
                 contradictions.append("'established' and 'not_established' (mutually exclusive states)")
+
+            # not_established on a TCP application-protocol rule: the protocol
+            # is identified only from the first data packet, which on TCP is
+            # established, so the rule never matches (live-verified for tls
+            # and http; the other TCP protocols by analogy).
+            protocol = (rule.protocol or '').lower()
+            not_established_app = (protocol in _TCP_APP_PROTOCOLS
+                                   and 'not_established' in flow_keywords)
+            if not_established_app:
+                contradictions.append(
+                    "'not_established' on a {p} rule: AWS Network Firewall identifies {p} only "
+                    "from the first data packet, which on TCP is already established, so this "
+                    "rule never matches".format(p=protocol.upper()))
             
             if contradictions:
                 contradiction_str = '; '.join(contradictions)
+                if not_established_app and len(contradictions) == 1:
+                    dst_port = (rule.dst_port or '').strip()
+                    port = dst_port if dst_port.isdigit() else 'any'
+                    suggestion = (
+                        "To act on the TCP handshake, use a tcp rule with flow:not_established "
+                        "instead (for example, pass tcp $HOME_NET any -> any {port} "
+                        "(flow:not_established,to_server; ...)). To act on {p} traffic, use "
+                        "flow:established or remove the flow state.").format(port=port, p=protocol.upper())
+                else:
+                    suggestion = "Remove one of the contradictory flow keywords - the rule will never match in its current state"
                 issue = {
                     'line': line_num,
                     'rule': rule,
                     'contradictions': contradictions,
                     'issue': f"Rule contains contradictory flow keywords: {contradiction_str}",
-                    'suggestion': "Remove one of the contradictory flow keywords - the rule will never match in its current state",
+                    'suggestion': suggestion,
                     'severity': 'warning'
                 }
                 issues.append(issue)
@@ -4639,15 +5621,48 @@ class RuleAnalyzer:
                 # (e.g., one uses geoip and the other uses domain matching)
                 rule1_content = self._keyword_content(rule1).lower()
                 rule2_content = self._keyword_content(rule2).lower()
-                if self.uses_different_detection_mechanisms(rule1_content, rule2_content):
+                # A negated geoip drop (all countries except a few) acts on the
+                # pass's traffic to every other country (verified live: an
+                # established geoip drop above a tls.sni pass blocks).
+                negated_geo_drop = self._geoip_specificity(rule1) == 'negated'
+                if (not negated_geo_drop
+                        and self.uses_different_detection_mechanisms(rule1_content, rule2_content)):
                     continue
-                if self.has_geographic_specificity(rule1_content, rule2_content):
+                if (not negated_geo_drop
+                        and self.has_geographic_specificity(rule1_content, rule2_content)):
                     continue
 
                 line1 = rules.index(rule1) + 1
                 line2 = rules.index(rule2) + 1
                 act = rule1.action.upper()
                 self._qualify_groups = self._cross_group(line1, line2)
+                # The drop covers only part of the pass's traffic (by port or
+                # by transport): Informational (tagged in
+                # _tag_specialized_findings).
+                scope = self._drop_coverage(rule1, rule2, variables,
+                                            addresses_cover=self._networks_cover(rule1, rule2, variables))
+                if scope is not None:
+                    move = self._move_advice(line2, line1)
+                    issues.append({
+                        'line1': line1,
+                        'line2': line2,
+                        'rule1': rule1,
+                        'rule2': rule2,
+                        'issue': ("Packet-level {act} rule at line {l1} is {earlier} than the "
+                                  "application-layer PASS rule at line {l2} and matches part of its "
+                                  "traffic ({scope}), so it acts on those packets before the PASS "
+                                  "rule can match; line {l2} still applies to all other "
+                                  "traffic").format(
+                                      act=act, l1=self._ln(line1), l2=self._ln(line2),
+                                      earlier=self._earlier(line1, line2), scope=scope),
+                        'suggestion': ("No change is needed if line {l1} is meant to block only that "
+                                       "traffic; otherwise {move} so the PASS rule decides the flow "
+                                       "first, or narrow line {l1}.").format(
+                                           l1=self._ln(line1), move=move[0].lower() + move[1:]),
+                        'severity': 'info'
+                    })
+                    self._qualify_groups = False
+                    continue
                 issues.append({
                     'line1': line1,
                     'line2': line2,
@@ -4672,11 +5687,9 @@ class RuleAnalyzer:
         """Check for asymmetric flow policies that allow one direction but block the other
         
         Detects when rules allow traffic in one direction (to_server) but block the
-        return traffic (to_client), or vice versa. This creates broken bidirectional communication.
-        
-        Severity levels:
-        - CRITICAL: Packet-level asymmetry (SIG_TYPE_PKT) - breaks connection establishment
-        - WARNING: Application-level asymmetry (SIG_TYPE_APPLAYER) - handshake works but app-layer fails
+        return traffic (to_client), or vice versa. Each pair is a Warning whose text
+        follows a decision table that matches the live results on AWS Network
+        Firewall (check_asymmetric_flow_pair).
         
         Args:
             rules: List of SuricataRule objects to analyze
@@ -4789,41 +5802,94 @@ class RuleAnalyzer:
             to_client_rule, to_client_line = rule1, line1
             to_client_action = action1
         
-        # Determine rule types to set appropriate severity
         type1 = self.get_suricata_rule_type(rule1)
         type2 = self.get_suricata_rule_type(rule2)
-        
-        # CRITICAL if both are application-level (SIG_TYPE_APPLAYER) - the blocking rule may be ignored/ineffective
-        # WARNING if both are packet-level (SIG_TYPE_PKT) - rules work as configured but create poor policy
-        if type1 == 'SIG_TYPE_APPLAYER' and type2 == 'SIG_TYPE_APPLAYER':
-            severity = 'critical'
-            severity_text = "CRITICAL - Application-level asymmetry"
-            impact_text = "The blocking rule may be ignored or ineffective at the application layer, potentially creating a security bypass."
-        elif type1 == 'SIG_TYPE_PKT' and type2 == 'SIG_TYPE_PKT':
-            severity = 'warning'
-            severity_text = "WARNING - Packet-level asymmetry"
-            impact_text = "Rules behave as configured, but create an asymmetric policy that will disrupt bidirectional communication."
+
+        # Decision table (design 3.4, live-verified on AWS Network Firewall).
+        # S is the to_server rule, C the to_client rule; the first matching
+        # row decides. Every row is a Warning.
+        s_ln = self._ln(to_server_line)
+        c_ln = self._ln(to_client_line)
+        server_first = next((p for p in (to_server_rule.protocol.lower(), to_client_rule.protocol.lower())
+                             if p in _SERVER_FIRST_PROTOCOLS), None)
+        c_facts = self._static_facts(to_client_rule)
+        if to_server_action == 'pass':
+            if ((to_client_rule.protocol or '').lower() in ('tcp', 'ip')
+                    and c_facts.sig_type == 'SIG_TYPE_PKT'
+                    and 'established' not in c_facts.flow_tokens):
+                severity_text = "WARNING - Handshake reply blocked"
+                impact_text = ("Line {c} has no 'established' flow option, so it drops the server's "
+                               "SYN-ACK and the connection never completes, whatever line {s} "
+                               "allows.").format(c=c_ln, s=s_ln)
+                suggestion = ("If line {c} should only act on server responses, add 'established' to "
+                              "its flow option (for example, flow:established,to_client); otherwise "
+                              "leave as-is if intended.").format(c=c_ln)
+            elif self._flow_scope(to_server_rule) and server_first:
+                severity_text = "WARNING - Server greeting blocked"
+                impact_text = ("{proto} servers send their greeting before the client sends data, so "
+                               "line {c} drops the greeting before line {s} can match, and the "
+                               "connection fails.").format(proto=server_first.upper(), c=c_ln, s=s_ln)
+                suggestion = ("If this traffic should be allowed, narrow line {c} so it does not match "
+                              "these servers' packets; otherwise leave as-is if intended.").format(c=c_ln)
+            elif self._flow_scope(to_server_rule):
+                severity_text = "WARNING - Drop has no effect"
+                impact_text = ("Line {s} ({lbl}) passes the whole flow from the client's {data} on, "
+                               "before the server responds, so line {c} never acts on the flows line "
+                               "{s} passes.").format(
+                                   s=s_ln, c=c_ln, data=self._app_data_name(to_server_rule.protocol),
+                                   lbl=self.get_display_label_for_type(
+                                       self.get_detailed_suricata_rule_type(to_server_rule)))
+                suggestion = ("If those responses should be blocked, move the condition into line {s} "
+                              "or narrow line {s} so it does not pass that traffic; otherwise remove "
+                              "line {c}, or leave as-is if intended.").format(s=s_ln, c=c_ln)
+            else:
+                severity_text = "WARNING - Packet-level asymmetry"
+                impact_text = ("Rules behave as configured, but create an asymmetric policy that will "
+                               "disrupt bidirectional communication.")
+                suggestion = (f"Either block both directions or allow both directions. "
+                              f"Bidirectional communication requires traffic flow in both directions.")
+        elif (self._flow_scope(to_client_rule) and server_first
+              and server_first in _GREETING_WAIT_PROTOCOLS):
+            # The client waits for the greeting, so the to_client pass decides
+            # the whole flow on it (live M6, I5, O5, F5).
+            severity_text = "WARNING - Drop has no effect"
+            impact_text = ("{proto} clients wait for the server's greeting before they send anything, "
+                           "so line {c} ({lbl}) passes the whole flow on that greeting and line {s} has "
+                           "no effect on the flows line {c} passes.").format(
+                               proto=server_first.upper(), c=c_ln, s=s_ln,
+                               lbl=self.get_display_label_for_type(
+                                   self.get_detailed_suricata_rule_type(to_client_rule)))
+            suggestion = ("If the client's traffic should be blocked, move the condition into line {c} "
+                          "or narrow line {c} so it does not pass that traffic; otherwise remove line "
+                          "{s}, or leave as-is if intended.").format(c=c_ln, s=s_ln)
+        elif self._flow_scope(to_client_rule) and server_first:
+            severity_text = "WARNING - Timing-dependent"
+            impact_text = ("{proto} servers send their greeting first. Line {c} can pass the whole flow "
+                           "on that greeting, but a client packet sent before it is dropped by line "
+                           "{s}, so the connection may or may not complete.").format(
+                               proto=server_first.upper(), c=c_ln, s=s_ln)
+            suggestion = ("Make the intent explicit: if this traffic should be allowed, narrow line "
+                          "{s}; if it should be blocked, remove line {c}.").format(s=s_ln, c=c_ln)
         else:
-            # Mixed types - be conservative and use warning
-            severity = 'warning'
-            severity_text = "WARNING - Mixed-level asymmetry"
-            impact_text = "Connection behavior may be unpredictable."
-        
-        # Build issue description
+            severity_text = "WARNING - Client traffic blocked"
+            impact_text = ("Line {s} drops the client's packets, so the connection fails whatever line "
+                           "{c} allows for the server's packets.").format(s=s_ln, c=c_ln)
+            suggestion = ("If this traffic should be allowed, narrow line {s}; otherwise line {c} has "
+                          "no effect on it and can be removed, or leave as-is if intended.").format(
+                              s=s_ln, c=c_ln)
+        severity = 'warning'
+
+        # Direction sentence (unchanged)
         if to_server_action in allow_actions and to_client_action in block_actions:
             issue = (f"{severity_text}: Asymmetric flow policy detected. "
-                    f"Client→Server traffic is {to_server_action.upper()} (line {self._ln(to_server_line)}), "
-                    f"but Server→Client response is {to_client_action.upper()} (line {self._ln(to_client_line)}). "
+                    f"Client→Server traffic is {to_server_action.upper()} (line {s_ln}), "
+                    f"but Server→Client response is {to_client_action.upper()} (line {c_ln}). "
                     f"{impact_text}")
-            suggestion = (f"Either block both directions or allow both directions. "
-                         f"Bidirectional communication requires traffic flow in both directions.")
         else:
             issue = (f"{severity_text}: Asymmetric flow policy detected. "
-                    f"Server→Client traffic is {to_client_action.upper()} (line {self._ln(to_client_line)}), "
-                    f"but Client→Server traffic is {to_server_action.upper()} (line {self._ln(to_server_line)}). "
+                    f"Server→Client traffic is {to_client_action.upper()} (line {c_ln}), "
+                    f"but Client→Server traffic is {to_server_action.upper()} (line {s_ln}). "
                     f"{impact_text}")
-            suggestion = (f"Either block both directions or allow both directions. "
-                         f"Bidirectional communication requires traffic flow in both directions.")
         
         return {
             'line1': min(line1, line2),
@@ -4841,6 +5907,99 @@ class RuleAnalyzer:
             'severity': severity
         }
     
+    def _flow_scope(self, rule: SuricataRule) -> bool:
+        """True when the rule's action covers the whole flow (design 3.4)."""
+        return self.get_detailed_suricata_rule_type(rule) in _FLOW_SCOPE_TYPES
+
+    def check_packet_pass_reply_drop(self, rules: List[SuricataRule],
+                                     variables: Dict[str, str]) -> List[Dict]:
+        """A packet pass without a flow keyword whose replies are dropped
+        (design 3.5; live-verified Q1, Q2, C1-C5, G4, and R7s for the shield).
+
+        The pass (for example itype, flags or geoip, no flow keyword) covers
+        only the packets it matches, so a drop or reject that matches the
+        replies still blocks them and the connection fails, unless another
+        pass earlier than the drop matches the replies. File order between
+        the pass and the drop does not matter.
+        """
+        issues = []
+        actual = [r for r in rules if not getattr(r, 'is_comment', False) and not getattr(r, 'is_blank', False)]
+        lines = {}
+        for r in actual:
+            lines[id(r)] = rules.index(r) + 1
+        blocking = ('drop', 'reject')
+        for a in actual:
+            if (a.action or '').lower() != 'pass':
+                continue
+            fa = self._rule_facts(a)
+            if (fa.sig_type != 'SIG_TYPE_PKT'
+                    or (a.protocol or '').lower() not in _LOW_LEVEL_PROTOCOLS
+                    or 'flow' in fa.names or a.direction != '->' or fa.conditional):
+                continue
+            set_only = all(op == 'set' for op, _n in fa.flowbits_ops)
+            kw = next((n for n in fa.ordered_names
+                       if n not in IPONLY_COMPATIBLE and not (n == 'flowbits' and set_only)),
+                      fa.ordered_names[0] if fa.ordered_names else 'packet')
+            a_line = lines[id(a)]
+            for b in actual:
+                if b is a or (b.action or '').lower() not in blocking:
+                    continue
+                if self._static_facts(b).flow_tokens & {'to_server', 'from_client', 'not_established'}:
+                    continue
+                if not self.rules_target_same_connection(a, b, variables):
+                    continue
+                b_line = lines[id(b)]
+                if self._reply_pass_before(actual, lines, a, b_line, variables):
+                    continue
+                first, second = (a, b) if a_line < b_line else (b, a)
+                self._qualify_groups = self._cross_group(a_line, b_line)
+                a_ref = self._ln(a_line)
+                b_ref = self._ln(b_line)
+                issue = ("WARNING - Packet-level pass only: Client→Server traffic is PASS (line {a}, "
+                         "{lbl}), but line {a} has no flow keyword and its {kw} keyword makes it a "
+                         "packet rule, so it passes only the packets it matches, not the replies. "
+                         "Server→Client replies are {act} by line {b}, so the connection fails.").format(
+                             a=a_ref, lbl=self.get_display_label_for_type(fa.sig_type), kw=kw,
+                             act=('REJECTED' if b.action.lower().startswith('reject') else 'DROPPED'),
+                             b=b_ref)
+                suggestion = ("If the replies should be allowed, add a pass for them above line {b}, "
+                              "or narrow line {b} so it does not match them; otherwise leave as-is if "
+                              "intended.").format(b=b_ref)
+                self._qualify_groups = False
+                issues.append({
+                    'line1': min(a_line, b_line),
+                    'line2': max(a_line, b_line),
+                    'rule1': first,
+                    'rule2': second,
+                    'to_server_line': a_line,
+                    'to_client_line': b_line,
+                    'to_server_action': 'PASS',
+                    'to_client_action': b.action.upper(),
+                    'rule_type1': self.get_suricata_rule_type(first),
+                    'rule_type2': self.get_suricata_rule_type(second),
+                    'issue': issue,
+                    'suggestion': suggestion,
+                    'severity': 'warning',
+                })
+        return issues
+
+    def _reply_pass_before(self, actual, lines, pass_rule, before_line, variables) -> bool:
+        """True when a pass other than ``pass_rule``, earlier than
+        ``before_line``, can match ``pass_rule``'s replies (not conditional)."""
+        for r in actual:
+            if r is pass_rule or lines[id(r)] >= before_line:
+                continue
+            if (r.action or '').lower() != 'pass' or self._flowbits_conditional(r):
+                continue
+            reply = (self.networks_overlap_loose(r.src_net, pass_rule.dst_net, variables)
+                     and self.networks_overlap_loose(r.dst_net, pass_rule.src_net, variables))
+            if not reply and r.direction == '<>':
+                reply = (self.networks_overlap_loose(r.src_net, pass_rule.src_net, variables)
+                         and self.networks_overlap_loose(r.dst_net, pass_rule.dst_net, variables))
+            if reply:
+                return True
+        return False
+
     def rules_target_same_connection(self, rule1: SuricataRule, rule2: SuricataRule,
                                      variables: Dict[str, str]) -> bool:
         """Check if two rules with opposite flow directions target the same connection
@@ -4868,8 +6027,8 @@ class RuleAnalyzer:
         forward_match = (
             self.networks_overlap_loose(rule1.src_net, rule2.dst_net, variables) and
             self.networks_overlap_loose(rule1.dst_net, rule2.src_net, variables) and
-            self.ports_overlap_loose(rule1.src_port, rule2.dst_port) and
-            self.ports_overlap_loose(rule1.dst_port, rule2.src_port)
+            self.ports_overlap_loose(rule1.src_port, rule2.dst_port, variables) and
+            self.ports_overlap_loose(rule1.dst_port, rule2.src_port, variables)
         )
         
         # For bidirectional rules (<>), also check reverse
@@ -4877,8 +6036,8 @@ class RuleAnalyzer:
             reverse_match = (
                 self.networks_overlap_loose(rule1.src_net, rule2.src_net, variables) and
                 self.networks_overlap_loose(rule1.dst_net, rule2.dst_net, variables) and
-                self.ports_overlap_loose(rule1.src_port, rule2.src_port) and
-                self.ports_overlap_loose(rule1.dst_port, rule2.dst_port)
+                self.ports_overlap_loose(rule1.src_port, rule2.src_port, variables) and
+                self.ports_overlap_loose(rule1.dst_port, rule2.dst_port, variables)
             )
             return forward_match or reverse_match
         
@@ -4998,6 +6157,23 @@ class RuleAnalyzer:
                         'severity': 'critical'
                     }
                     issues.append(issue)
+
+            # A SYN-only rule without a flow direction: CreateRuleGroup
+            # rejects the rule group (shared predicate, also used by the
+            # rule validator and Test Flow).
+            if is_syn_only_without_direction(rule):
+                issues.append({
+                    'line': line_num,
+                    'rule': rule,
+                    'keyword': 'flags:S',
+                    'issue': ("AWS Network Firewall rejects a SYN-only rule (flags:S) to specific "
+                              "destination ports without a flow direction (\"SYN-only to port(s) ... "
+                              "w/o direction specified\"), so this rule group will be rejected as "
+                              "invalid."),
+                    'suggestion': ("Add a flow direction, for example flow:to_server, or set the "
+                                   "destination port to any."),
+                    'severity': 'critical'
+                })
         
         return issues
     

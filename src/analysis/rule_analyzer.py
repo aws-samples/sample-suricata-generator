@@ -234,6 +234,48 @@ _STANDARD_PORTS = {
     'krb5': (88,), 'nfs': (2049,), 'dcerpc': (135,),
 }
 
+
+def _join_names(names):
+    # type: (List[str]) -> str
+    """'HTTP', 'HTTP and SSH', 'HTTP, SSH and TLS'."""
+    names = list(names)
+    if len(names) <= 1:
+        return "".join(names)
+    return "{0} and {1}".format(", ".join(names[:-1]), names[-1])
+
+
+# Well-known alternate ports: traffic on them is common, so a note about
+# them gets no uncommon-port sentence (the sentence still names only the
+# standard ports).
+_ALTERNATE_PORTS = {
+    'http': (8080, 8000, 8008, 8888),
+    'tls': (8443,), 'https': (8443,),
+}
+
+
+def _uncommon_port_sentence(protocols, port):
+    # type: (List[str], Optional[str]) -> str
+    """'HTTP normally uses port 80, not 443, so this affects only uncommon
+    traffic.' when ``port`` is one port number that is none of the usual
+    ports of ``protocols``; '' otherwise (port lists, ranges, variables, a
+    usual or well-known alternate port, or a protocol without usual ports)."""
+    text = (port or '').strip()
+    if not text.isdigit() or not protocols:
+        return ""
+    number = int(text)
+    usual = []
+    for proto in protocols:
+        ports = _STANDARD_PORTS.get((proto or '').lower())
+        if not ports or number in ports or number in _ALTERNATE_PORTS.get((proto or '').lower(), ()):
+            return ""
+        for p in ports:
+            if p not in usual:
+                usual.append(p)
+    verb = "uses" if len(protocols) == 1 else "use"
+    word = "port" if len(usual) == 1 else "ports"
+    return "{0} normally {1} {2} {3}, not {4}, so this affects only uncommon traffic.".format(
+        _join_names(protocols), verb, word, _join_names([str(p) for p in usual]), number)
+
 # A positive app-layer-protocol statement (the negated form starts with '!').
 _POSITIVE_ALP_RE = re.compile(r'(?:^|;)\s*app-layer-protocol\s*:\s*([a-z0-9_-]+)')
 
@@ -678,6 +720,7 @@ class RuleAnalyzer:
         conflicts = {'critical': [], 'warning': [], 'info': [], 'protocol_layering': [], 'sticky_buffer_order': [], 'udp_flow_established': [], 'protocol_keyword_mismatch': [], 'asymmetric_flow': [], 'reject_unsupported_protocol': [], 'unsupported_keywords': [], 'pcre_restrictions': [], 'priority_strict_order': []}
         self._handshake_drop_findings = {}
         self._packet_pass_findings = set()
+        self._partial_notes = {}
         self._line_labels = line_labels or None
         self._qualify_groups = False
         
@@ -765,6 +808,9 @@ class RuleAnalyzer:
 
         # Remove critical/warning conflicts that are covered by protocol layering conflicts
         self._deduplicate_protocol_layering_conflicts(conflicts)
+
+        # One finding per rule that two or more partial-coverage notes name.
+        self._group_partial_coverage_findings(conflicts)
         
         # Check for sticky buffer ordering issues (separate from conflict detection)
         sticky_buffer_issues = self.check_sticky_buffer_ordering(rules)
@@ -2551,8 +2597,10 @@ class RuleAnalyzer:
             (rule1.dst_port == 'any' and rule2.dst_port != 'any')):
             return True
         
-        # No content restrictions vs specific content
-        if not self._option_content(rule1) and self._option_content(rule2):
+        # No content restrictions vs specific content. Logging and
+        # descriptive options (alert, noalert, metadata, classtype, ...)
+        # never restrict which traffic a rule matches, so they don't count.
+        if not self._has_matching_options(rule1) and self._has_matching_options(rule2):
             return True
         
         # Flow-only keywords vs app-layer content matching
@@ -2774,6 +2822,11 @@ class RuleAnalyzer:
         """The rule's content options (msg/sid/rev excluded), values kept."""
         return self._views(rule)[0]
 
+    def _has_matching_options(self, rule) -> bool:
+        """True when the rule has an option that affects which traffic it
+        matches (any keyword outside _NON_MATCHING_NAMES)."""
+        return bool(_keyword_names_and_flow(self._keyword_content(rule))[0])
+
     def _keyword_content(self, rule) -> str:
         """_option_content with quoted values masked (case preserved)."""
         return self._views(rule)[1]
@@ -2831,7 +2884,8 @@ class RuleAnalyzer:
         full_content = self._rule_full_content(rule).lower()
         return bool(re.search(r'app-layer-protocol:\s*!\w+', full_content))
 
-    def file_order_suggestion(self, upper_line, lower_line, higher_priority_is_upper, action_kind):
+    def file_order_suggestion(self, upper_line, lower_line, higher_priority_is_upper, action_kind,
+                              higher_kind=None, lower_protocol=None):
         """Compose a correct inter-type protocol-layering suggestion
         (Defect #1, Requirement 8).
 
@@ -2882,11 +2936,22 @@ class RuleAnalyzer:
         # constraining the higher-priority rule (or accepting the behavior).
         # Reordering is never suggested here.
         if action_kind == 'redundant':
+            # ``higher_kind`` ("IP-only" or "packet") and ``lower_protocol``
+            # ("TLS") name the two rules; both are optional.
+            order = ("order in the policy" if self._cross_group(upper_line, lower_line)
+                     else "order in the file")
+            hi = self._ln(higher_file_line)
+            lo = self._ln(lower_file_line)
             return (
-                "The rule at line {lo} is not unreachable by reordering "
-                "(IPONLY/type processing order ignores {pos}); "
-                "{constrain}, or leave as-is if intended."
-            ).format(lo=self._ln(lower_file_line), constrain=constrain, pos=pos)
+                "{nr}: the {kind}rule at line {hi} acts on the connection's first packet, "
+                "before line {lo} can see the {proto}data, whatever their {order}. If line "
+                "{lo} should act on that traffic, narrow line {hi} (tighten its addresses or "
+                "ports) so it no longer matches it; otherwise remove line {lo}'s overlap with "
+                "line {hi}, or leave as-is if intended."
+            ).format(nr=self._no_reorder(upper_line, lower_line),
+                     kind=(higher_kind + " ") if higher_kind else "",
+                     proto=(lower_protocol + " ") if lower_protocol else "application ",
+                     hi=hi, lo=lo, order=order)
         return (
             "{nr} (processing order is "
             "determined by rule type, not {pos}); {constrain}, or "
@@ -3090,15 +3155,15 @@ class RuleAnalyzer:
                     "{hp} rule at line {hl} ({lbl}) matches the connection's handshake "
                     "packets, so it acts before the {lp} rule at line {ll} can inspect "
                     "application data, but only for the specific traffic it matches "
-                    "({eff}); the lower rule still applies to all other traffic. No "
+                    "({eff}); line {ll} still applies to all other traffic. No "
                     "action is required unless this overlap was unintended."
                 ).format(hp=higher_type_name, hl=self._ln(higher_line), lbl=higher_type_label,
                          lp=lower_type_name, ll=self._ln(lower_line_num), eff=effect_clause)
             return (
                 "{hp} rule at line {hl} ({lbl}) is processed before {lp} rule "
-                "at line {ll} due to protocol layering, but it pre-empts the "
-                "lower rule only for the specific traffic it matches ({eff}); "
-                "the lower rule still applies to all other traffic. No action "
+                "at line {ll} due to protocol layering, but it pre-empts "
+                "line {ll} only for the specific traffic it matches ({eff}); "
+                "line {ll} still applies to all other traffic. No action "
                 "is required unless this overlap was unintended."
             ).format(hp=higher_type_name, hl=self._ln(higher_line), lbl=higher_type_label,
                      lp=lower_type_name, ll=self._ln(lower_line_num), eff=effect_clause)
@@ -3128,19 +3193,32 @@ class RuleAnalyzer:
                 return tag_finding(finding, Category.PROTOCOL_LAYERING, sev)
 
             # An IP-only drop that covers only part of the application rule's
-            # traffic, by port or by transport (live N1, T1 for the handshake
-            # forms): Informational, naming the part it blocks.
+            # traffic, by port, by transport or by address (live N1, T1 for
+            # the handshake forms): Informational, naming the part it blocks.
             if (higher_rule_type == 'SIG_TYPE_IPONLY'
                     and (higher_priority_rule.action or '').lower() in ('drop', 'reject')
                     and (lower_priority_rule.action or '').lower() in ('pass', 'alert', 'drop', 'reject')):
+                addresses_cover = self._networks_cover(
+                    higher_priority_rule, lower_priority_rule, variables)
                 scope = self._drop_coverage(
                     higher_priority_rule, lower_priority_rule, variables,
-                    addresses_cover=self._networks_cover(higher_priority_rule, lower_priority_rule, variables))
+                    addresses_cover=addresses_cover)
+                if scope is None and not addresses_cover:
+                    # The drop covers the rule's ports and transport but only
+                    # some of its addresses: still only part of its traffic.
+                    app_proto = self._overlap_protocol(lower_priority_rule)
+                    if _app_transports(app_proto) is not None:
+                        scope = "the {0} traffic it matches".format(app_proto.upper())
                 if scope is not None:
+                    dparts = self._drop_coverage(
+                        higher_priority_rule, lower_priority_rule, variables,
+                        addresses_cover=addresses_cover, as_parts=True)
                     issue, suggestion = self._ip_only_partial_drop_texts(
                         higher_type_name, self._ln(higher_line), higher_type_label,
-                        lower_type_name, self._ln(lower_line_num), scope)
-                    return tag_finding({
+                        lower_type_name, self._ln(lower_line_num), scope,
+                        self._overlap_protocol(lower_priority_rule).upper(),
+                        dparts[2] if dparts else None)
+                    return self._mark_partial(tag_finding({
                         'upper_rule': upper_rule,
                         'lower_rule': lower_rule,
                         'upper_line': upper_line,
@@ -3148,24 +3226,35 @@ class RuleAnalyzer:
                         'severity': 'protocol_layering',
                         'issue': issue,
                         'suggestion': suggestion,
-                    }, Category.PROTOCOL_LAYERING, Severity.INFORMATIONAL)
+                    }, Category.PROTOCOL_LAYERING, Severity.INFORMATIONAL),
+                        'drop', higher_line, lower_line_num, higher_priority_rule,
+                        lower_priority_rule, higher_type_label,
+                        transport=dparts[1] if dparts else None,
+                        ports=dparts[2] if dparts else None, addresses_cover=addresses_cover)
 
             # An IP-only pass that covers only part of the application drop's
-            # traffic, by port or by transport (live S7: the pass decides at
-            # the SYN, whatever the file order): Informational, naming the part
-            # it allows.
+            # traffic, by port, by transport or by address (live S7: the pass
+            # decides at the SYN, whatever the file order): Informational,
+            # naming the part it allows.
             if (higher_rule_type == 'SIG_TYPE_IPONLY'
                     and (higher_priority_rule.action or '').lower() == 'pass'
                     and (lower_priority_rule.action or '').lower() in ('drop', 'reject')):
                 parts = self._drop_coverage(higher_priority_rule, lower_priority_rule, variables,
                                             standard_ports=False, as_parts=True)
+                addresses_cover = self._networks_cover(
+                    higher_priority_rule, lower_priority_rule, variables)
+                if parts is None and not addresses_cover:
+                    # The pass covers the drop's ports and transport but only
+                    # some of its addresses: still only part of its traffic.
+                    app_proto = self._overlap_protocol(lower_priority_rule)
+                    if _app_transports(app_proto) is not None:
+                        parts = (app_proto.upper(), None, None)
                 if parts is not None:
                     issue, suggestion = self._ip_only_partial_pass_texts(
                         higher_type_name, self._ln(higher_line), higher_type_label,
                         lower_type_name, (lower_priority_rule.action or '').lower(),
-                        self._ln(lower_line_num), parts,
-                        self._networks_cover(higher_priority_rule, lower_priority_rule, variables))
-                    return tag_finding({
+                        self._ln(lower_line_num), parts, addresses_cover)
+                    return self._mark_partial(tag_finding({
                         'upper_rule': upper_rule,
                         'lower_rule': lower_rule,
                         'upper_line': upper_line,
@@ -3173,7 +3262,10 @@ class RuleAnalyzer:
                         'severity': 'protocol_layering',
                         'issue': issue,
                         'suggestion': suggestion,
-                    }, Category.PROTOCOL_LAYERING, Severity.INFORMATIONAL)
+                    }, Category.PROTOCOL_LAYERING, Severity.INFORMATIONAL),
+                        'pass', higher_line, lower_line_num, higher_priority_rule,
+                        lower_priority_rule, higher_type_label,
+                        transport=parts[1], ports=parts[2], addresses_cover=addresses_cover)
 
         result = None
 
@@ -3255,10 +3347,13 @@ class RuleAnalyzer:
                 suggestion = _reframed_suggestion()
             else:
                 issue = (f"{higher_type_name} rule at line {self._ln(higher_line)} ({higher_type_label}) "
-                        f"will be processed before {lower_type_name} rule at line {self._ln(lower_line_num)} due to protocol layering, "
-                        f"making the lower rule redundant")
+                        f"blocks this traffic on the connection's first packet, before the "
+                        f"{lower_type_name} rule at line {self._ln(lower_line_num)} can match, so line "
+                        f"{self._ln(lower_line_num)} is redundant for that traffic.")
                 suggestion = self.file_order_suggestion(
-                    upper_line, lower_line, higher_priority_is_upper, action_kind)
+                    upper_line, lower_line, higher_priority_is_upper, action_kind,
+                    higher_kind='IP-only' if higher_rule_type == 'SIG_TYPE_IPONLY' else 'packet',
+                    lower_protocol=self._overlap_protocol(lower_priority_rule).upper())
             result = {
                 'upper_rule': upper_rule,
                 'lower_rule': lower_rule,
@@ -4139,12 +4234,23 @@ class RuleAnalyzer:
                 if tcp_part:
                     # UDP: the earlier pass decides the query. TCP: the ip
                     # drop blocks the SYN (live W1).
+                    covers = self._networks_cover(higher_rule, lower_rule_pl, variables)
                     scope = self._drop_coverage(
                         higher_rule, lower_rule_pl, variables, transport='tcp',
-                        addresses_cover=self._networks_cover(higher_rule, lower_rule_pl, variables))
+                        addresses_cover=covers)
+                    dparts = self._drop_coverage(
+                        higher_rule, lower_rule_pl, variables, transport='tcp',
+                        addresses_cover=covers, as_parts=True)
                     issue, suggestion = self._ip_only_partial_drop_texts(
-                        hp, hl, higher_label, lp, ll, scope)
-                    return (finding(issue, suggestion), Severity.INFORMATIONAL)
+                        hp, hl, higher_label, lp, ll, scope,
+                        self._overlap_protocol(lower_rule_pl).upper(),
+                        dparts[2] if dparts else None)
+                    return (self._mark_partial(finding(issue, suggestion), 'drop', higher_line,
+                                               lower_line_pl, higher_rule, lower_rule_pl, higher_label,
+                                               transport=dparts[1] if dparts else None,
+                                               ports=dparts[2] if dparts else None,
+                                               addresses_cover=covers),
+                            Severity.INFORMATIONAL)
                 # The earlier pass decides the client's first packet.
                 if not reply:
                     return (None, None)
@@ -4195,10 +4301,14 @@ class RuleAnalyzer:
                     # pass allows the SYN and the whole flow (live W4).
                     parts = self._drop_coverage(higher_rule, lower_rule_pl, variables, transport='tcp',
                                                 standard_ports=False, as_parts=True)
+                    covers = self._networks_cover(higher_rule, lower_rule_pl, variables)
                     issue, suggestion = self._ip_only_partial_pass_texts(
-                        hp, hl, higher_label, lp, l_action, ll, parts,
-                        self._networks_cover(higher_rule, lower_rule_pl, variables))
-                    return (finding(issue, suggestion), Severity.INFORMATIONAL)
+                        hp, hl, higher_label, lp, l_action, ll, parts, covers)
+                    return (self._mark_partial(finding(issue, suggestion), 'pass', higher_line,
+                                               lower_line_pl, higher_rule, lower_rule_pl, higher_label,
+                                               transport=parts[1], ports=parts[2],
+                                               addresses_cover=covers),
+                            Severity.INFORMATIONAL)
                 # The earlier drop decides the client's first packet.
                 return (None, None)
             pass_covers_drop = (
@@ -4442,6 +4552,7 @@ class RuleAnalyzer:
         of that protocol's traffic to the port is allowed.
         """
         name, transport, ports = parts
+        note = _uncommon_port_sentence([name], ports)
         kind = "{0} over {1}".format(name, transport) if transport else name
         if addresses_cover:
             if transport:
@@ -4456,20 +4567,26 @@ class RuleAnalyzer:
         return (
             "{hp} pass rule at line {hl} ({lbl}) allows {scope} on the connection's first packet, "
             "before the {lp} {act} rule at line {ll} can match, so line {ll} never acts on that "
-            "traffic; line {ll} still applies to all other {lp} traffic.".format(
-                hp=hp, hl=hl, lbl=lbl, scope=scope, lp=lp, act=act, ll=ll),
+            "traffic; line {ll} still applies to all other {app} traffic.{tail}".format(
+                hp=hp, hl=hl, lbl=lbl, scope=scope, lp=lp, act=act, ll=ll, app=name,
+                tail=(" " + note) if note else ""),
             "No change is needed if line {hl} is an intended exception to line {ll}; otherwise "
             "narrow line {hl} so it does not match {target}.".format(hl=hl, ll=ll, target=target))
 
     @staticmethod
-    def _ip_only_partial_drop_texts(hp, hl, lbl, lp, ll, scope):
+    def _ip_only_partial_drop_texts(hp, hl, lbl, lp, ll, scope, app=None, ports=None):
         """Issue and suggestion for an IP-only drop that blocks only part of
-        the application rule's traffic on the connection's first packet."""
+        the application rule's traffic on the connection's first packet.
+        ``app`` is the protocol the rule is compared as (TLS for a tcp rule
+        with app-layer-protocol:tls); it defaults to ``lp``. ``ports`` is the
+        port part of the scope, for the uncommon-port sentence."""
+        note = _uncommon_port_sentence([app or lp], ports)
         return (
             "{hp} rule at line {hl} ({lbl}) blocks {scope} on the connection's first packet, "
             "before the {lp} rule at line {ll} can match; line {ll} still applies to all other "
-            "{lp} traffic. No action is required unless this overlap was unintended.".format(
-                hp=hp, hl=hl, lbl=lbl, scope=scope, lp=lp, ll=ll),
+            "{app} traffic.{tail} No action is required unless this overlap was unintended.".format(
+                hp=hp, hl=hl, lbl=lbl, scope=scope, lp=lp, ll=ll, app=app or lp,
+                tail=(" " + note) if note else ""),
             "No change is needed if line {hl} is meant to block only that traffic; otherwise "
             "narrow line {hl} so it does not match it.".format(hl=hl))
 
@@ -4744,6 +4861,205 @@ class RuleAnalyzer:
         
         return False
     
+    # ------------------------------------------------------------------
+    # Grouping of partial-coverage notes (Rule Analyzer 4.2.1)
+    # ------------------------------------------------------------------
+    def _partial_meta(self):
+        """Per-run registry: id() of a partial-coverage note -> its facts."""
+        meta = getattr(self, '_partial_notes', None)
+        if meta is None:
+            meta = {}
+            self._partial_notes = meta
+        return meta
+
+    def _mark_partial(self, finding, kind, ip_line, other_line, ip_rule, other_rule, ip_label,
+                      transport=None, ports=None, addresses_cover=True):
+        """Record a partial-coverage note so it can be grouped with others
+        that name the same rule. ``kind`` is 'pass' (an IP-only pass allows
+        part of a drop's traffic) or 'drop' (an IP-only drop blocks part of
+        another rule's traffic)."""
+        # The finding itself is kept so a later dict that reuses its id()
+        # (after this one is discarded) is never taken for a note.
+        self._partial_meta()[id(finding)] = {
+            'finding': finding,
+            'kind': kind,
+            'ip_line': ip_line,
+            'other_line': other_line,
+            'ip_rule': ip_rule,
+            'other_rule': other_rule,
+            'hp': (ip_rule.protocol or '').upper(),
+            'lbl': ip_label,
+            'lp': (other_rule.protocol or '').upper(),
+            'app': self._overlap_protocol(other_rule).upper(),
+            'act': (other_rule.action or '').lower(),
+            'transport': transport,
+            'ports': ports,
+            'addresses_cover': bool(addresses_cover),
+        }
+        return finding
+
+    _GROUP_LIST_LIMIT = 10
+
+    def _group_line_list(self, lines, shared_line):
+        """'lines 1, 2 and 4' / 'lines 1, 2, ... 10 and 5 more' for grouped text."""
+        shown = [self._ln(n, self._cross_group(n, shared_line)) for n in lines[:self._GROUP_LIST_LIMIT]]
+        rest = len(lines) - len(shown)
+        if rest > 0:
+            return "lines {0} and {1:,} more".format(", ".join(shown), rest)
+        return "lines {0} and {1}".format(", ".join(shown[:-1]), shown[-1])
+
+    def _group_partial_coverage_findings(self, conflicts) -> None:
+        """Merge partial-coverage notes that name the same rule into one
+        Informational finding per shared rule (two or more notes).
+
+        Each note names an IP-only rule and another rule. Greedy: the rule
+        named by the most remaining notes forms a group first, so one broad
+        rule paired with many narrow ones gives one finding. A rule named by
+        only one remaining note keeps that note's own text.
+        """
+        meta = self._partial_meta()
+        items = conflicts.get('protocol_layering') or []
+        notes = [f for f in items if meta.get(id(f), {}).get('finding') is f]
+        if len(notes) < 2:
+            meta.clear()
+            return
+        position = {id(f): pos for pos, f in enumerate(items)}
+        unassigned = set(range(len(notes)))
+        by_key = {}
+        for idx, f in enumerate(notes):
+            m = meta[id(f)]
+            by_key.setdefault((m['kind'], 'other', m['other_line']), []).append(idx)
+            by_key.setdefault((m['kind'], 'ip', m['ip_line']), []).append(idx)
+        replace = {}
+        removed = set()
+        while True:
+            best = None
+            best_rank = None
+            for key, members in by_key.items():
+                count = sum(1 for i in members if i in unassigned)
+                if count < 2:
+                    continue
+                # More notes first; on a tie the application rule ('other')
+                # is the shared rule, then the lower line.
+                rank = (count, key[1] == 'other', -key[2])
+                if best_rank is None or rank > best_rank:
+                    best, best_rank = key, rank
+            if best is None:
+                break
+            member_field = 'ip_line' if best[1] == 'other' else 'other_line'
+            members = sorted((i for i in by_key[best] if i in unassigned),
+                             key=lambda i: meta[id(notes[i])][member_field])
+            for i in members:
+                unassigned.discard(i)
+            grouped = self._grouped_partial_finding(best, [meta[id(notes[i])] for i in members])
+            first = min(members, key=lambda i: position[id(notes[i])])
+            replace[id(notes[first])] = grouped
+            removed.update(id(notes[i]) for i in members if i != first)
+        if replace:
+            conflicts['protocol_layering'] = [replace.get(id(f), f) for f in items if id(f) not in removed]
+        meta.clear()
+
+    def _grouped_partial_finding(self, key, members):
+        """One Informational finding for the notes in ``members`` (their
+        facts), which all name the shared rule of ``key``."""
+        kind, role, shared_line = key
+        one = members[0]
+        if role == 'other':
+            shared_rule = one['other_rule']
+            lines = [m['ip_line'] for m in members]
+            rules = [m['ip_rule'] for m in members]
+        else:
+            shared_rule = one['ip_rule']
+            lines = [m['other_line'] for m in members]
+            rules = [m['other_rule'] for m in members]
+        listed = self._group_line_list(lines, shared_line)
+        cross = any(self._cross_group(n, shared_line) for n in lines)
+        s = self._ln(shared_line, cross)
+        n = len(members)
+        apps = {m['app'] for m in members}
+        app = (next(iter(apps)) + " ") if len(apps) == 1 else ""
+        # A port that every grouped note names (all the same transport part
+        # too) is kept in the text, with the protocols, as the single notes do.
+        shared_port = None
+        if all(m['ports'] is not None for m in members) and len({m['ports'] for m in members}) == 1:
+            if len({m['transport'] for m in members}) == 1:
+                shared_port = one['ports']
+        note = ""
+        if shared_port is not None:
+            protos = []
+            for m in members:
+                if m['app'] not in protos:
+                    protos.append(m['app'])
+            names = _join_names(protos)
+            transport = one['transport']
+            kind_txt = "{0} over {1}".format(names, transport) if transport else names
+            covers = all(m['addresses_cover'] for m in members)
+            app = names + " "
+            note = _uncommon_port_sentence(protos, shared_port)
+
+        def scope(pronoun):
+            if shared_port is None:
+                return "the {0}traffic {1}".format(app, pronoun)
+            if covers:
+                head = kind_txt if transport else names + " traffic"
+                return "{0} to port {1}".format(head, shared_port)
+            return "the {0} traffic {1} to port {2}".format(kind_txt, pronoun, shared_port)
+
+        tail = (" " + note) if note else ""
+        if kind == 'pass' and role == 'other':
+            issue = ("{n} IP-only pass rules at {listed} each allow {sc} on "
+                     "the connection's first packet, before the {lp} {act} rule at line {s} can match, "
+                     "so line {s} never acts on that traffic; line {s} still applies to all other "
+                     "{app}traffic.{tail}").format(n=n, listed=listed, sc=scope("they match"), app=app,
+                                                   lp=one['lp'], act=one['act'], s=s, tail=tail)
+            suggestion = ("No change is needed if these pass rules are intended exceptions to line {s}; "
+                          "otherwise narrow them so they do not match that {app}traffic.").format(s=s, app=app)
+        elif kind == 'pass':
+            acts = sorted({m['act'] for m in members})
+            actword = " and ".join(acts)
+            issue = ("{hp} pass rule at line {s} ({lbl}) allows {sc} on the "
+                     "connection's first packet, before the {n} {app}{actword} rules at {listed} can "
+                     "match, so those rules never act on that traffic; they still apply to all other "
+                     "{app}traffic.{tail}").format(hp=one['hp'], s=s, lbl=one['lbl'], sc=scope("it matches"),
+                                                   app=app, n=n, actword=actword, listed=listed, tail=tail)
+            suggestion = ("No change is needed if line {s} is an intended exception to those rules; "
+                          "otherwise narrow line {s} so it does not match their traffic.").format(s=s)
+        elif role == 'ip':
+            issue = ("{hp} rule at line {s} ({lbl}) blocks {sc} on the "
+                     "connection's first packet, before the {n} {app}rules at {listed} can match; those "
+                     "rules still apply to all other {app}traffic.{tail} No action is required unless this "
+                     "overlap was unintended.").format(hp=one['hp'], s=s, lbl=one['lbl'], sc=scope("it matches"),
+                                                       app=app, n=n, listed=listed, tail=tail)
+            suggestion = ("No change is needed if line {s} is meant to block only that traffic; "
+                          "otherwise narrow line {s} so it does not match it.").format(s=s)
+        else:
+            issue = ("{n} IP-only rules at {listed} each block {sc} on the "
+                     "connection's first packet, before the {lp} rule at line {s} can match; line {s} "
+                     "still applies to all other {app}traffic.{tail} No action is required unless this "
+                     "overlap was unintended.").format(n=n, listed=listed, sc=scope("they match"), app=app,
+                                                       lp=one['lp'], s=s, tail=tail)
+            suggestion = ("No change is needed if those rules are meant to block only that traffic; "
+                          "otherwise narrow them so they do not match it.")
+        # The pair fields name the shared rule and the first listed rule, so
+        # reports, jump links and ignoring keep working; grouped_lines lists
+        # every rule the finding covers besides the shared one.
+        first_line, first_rule = lines[0], rules[0]
+        if shared_line < first_line:
+            pair = (shared_rule, first_rule, shared_line, first_line)
+        else:
+            pair = (first_rule, shared_rule, first_line, shared_line)
+        return tag_finding({
+            'upper_rule': pair[0],
+            'lower_rule': pair[1],
+            'upper_line': pair[2],
+            'lower_line': pair[3],
+            'severity': 'protocol_layering',
+            'issue': issue,
+            'suggestion': suggestion,
+            'shared_line': shared_line,
+            'grouped_lines': list(lines),
+        }, Category.PROTOCOL_LAYERING, Severity.INFORMATIONAL)
+
     def _deduplicate_protocol_layering_conflicts(self, conflicts: Dict[str, List[Dict]]) -> None:
         """Remove critical/warning conflicts that are covered by protocol layering conflicts
         

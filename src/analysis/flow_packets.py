@@ -23,11 +23,12 @@ PROTOCOLS = (
 # Protocols simulated over a TCP connection.
 TCP_PROTOCOLS = frozenset({
     "tcp", "http", "tls", "ssh", "smtp", "ftp", "imap",
-    "dcerpc", "smb", "krb5", "msn", "ikev2", "http2",
+    "dcerpc", "smb", "krb5", "msn", "http2",
 })
 
-# Protocols simulated as one UDP datagram and its reply.
-UDP_PROTOCOLS = frozenset({"udp", "dns", "ntp", "dhcp", "tftp"})
+# Protocols simulated as one UDP datagram and its reply. IKEv2 runs over
+# UDP (ports 500 and 4500), so it is simulated here, not as TCP.
+UDP_PROTOCOLS = frozenset({"udp", "dns", "ntp", "dhcp", "tftp", "ikev2"})
 
 # TCP-based protocols where the server speaks first after the handshake.
 SERVER_FIRST_PROTOCOLS = frozenset({"smtp", "ftp", "imap", "ssh"})
